@@ -226,3 +226,105 @@ func TestSharedHostWindowVisibilityAndFinishTwoHop(t *testing.T) {
 		t.Fatalf("expected target appid hidden=true after toggle, got %+v", rt.windowHidden)
 	}
 }
+
+func TestSetWindowVisibilityMCPTool(t *testing.T) {
+	rt := &stubSharedRuntime{
+		sessions: []map[string]any{
+			{"session_id": "sidA", "appid": "wx1111111111111111", "active_appid": "wx1111111111111111", "state": "debug_ready", "cdp_websocket": "ws://127.0.0.1:62001"},
+			{"session_id": "sidB", "appid": "wx2222222222222222", "active_appid": "wx2222222222222222", "state": "debug_ready", "cdp_websocket": "ws://127.0.0.1:62002"},
+			{"session_id": "sidClosed", "appid": "wx3333333333333333", "active_appid": "wx3333333333333333", "state": "closed"},
+		},
+	}
+	svc := &Service{
+		Runtime:  rt,
+		activeWS: "ws://127.0.0.1:62001",
+		twoHop:   map[string]twoHopSession{},
+	}
+
+	// Explicit session_id targets sidB only.
+	res, err := svc.Call(context.Background(), "set_window_visibility", map[string]any{"session_id": "sidB", "hide": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := res.(map[string]any)
+	if m["ok"] != true || m["session_id"] != "sidB" || m["appid"] != "wx2222222222222222" || m["hide_window"] != true || m["visible"] != false {
+		t.Fatalf("unexpected set_window_visibility response: %+v", m)
+	}
+	if !rt.windowHidden["sidB:wx2222222222222222"] {
+		t.Fatalf("expected sidB hidden=true, got %+v", rt.windowHidden)
+	}
+	if _, touchedA := rt.windowHidden["sidA:wx1111111111111111"]; touchedA {
+		t.Fatalf("toggling sidB must not touch sidA: %+v", rt.windowHidden)
+	}
+
+	// Omitted session_id targets the currently selected activeWS session (sidA).
+	res, err = svc.Call(context.Background(), "set_window_visibility", map[string]any{"hide": false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = res.(map[string]any)
+	if m["ok"] != true || m["session_id"] != "sidA" || m["visible"] != true {
+		t.Fatalf("unexpected default-session response: %+v", m)
+	}
+	if hidden, ok := rt.windowHidden["sidA:wx1111111111111111"]; !ok || hidden {
+		t.Fatalf("expected sidA hidden=false, got ok=%v hidden=%v", ok, hidden)
+	}
+
+	// Closed or unknown session_id must fail cleanly.
+	res, err = svc.Call(context.Background(), "set_window_visibility", map[string]any{"session_id": "sidClosed", "hide": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.(map[string]any)["ok"] != false {
+		t.Fatalf("expected ok=false for closed session, got %+v", res)
+	}
+}
+
+func TestAppIDForArgsResolvesSessionAccurately(t *testing.T) {
+	rt := &stubSharedRuntime{
+		sessions: []map[string]any{
+			{"session_id": "sidA", "appid": "wx1111111111111111", "active_appid": "wx1111111111111111", "state": "debug_ready", "cdp_websocket": "ws://127.0.0.1:62001"},
+			{"session_id": "sidB", "appid": "wx2222222222222222", "active_appid": "wx2222222222222222", "state": "debug_ready", "cdp_websocket": "ws://127.0.0.1:62002"},
+		},
+	}
+	svc := &Service{
+		Runtime:  rt,
+		activeWS: "ws://127.0.0.1:62001",
+		twoHop:   map[string]twoHopSession{},
+	}
+
+	if got := svc.appIDForArgs(map[string]any{"session_id": "sidA"}); got != "wx1111111111111111" {
+		t.Fatalf("sidA -> %q, want wx1111111111111111", got)
+	}
+	if got := svc.appIDForArgs(map[string]any{"session_id": "sidB"}); got != "wx2222222222222222" {
+		t.Fatalf("sidB -> %q, want wx2222222222222222", got)
+	}
+	// Unknown explicit session_id must NOT fall back to another running session.
+	if got := svc.appIDForArgs(map[string]any{"session_id": "sidUnknown"}); got != "" {
+		t.Fatalf("unknown session_id -> %q, want empty", got)
+	}
+	// Omitted appid & session_id prefers the currently selected activeWS session (sidA, not last sidB).
+	if got := svc.appIDForArgs(map[string]any{}); got != "wx1111111111111111" {
+		t.Fatalf("default activeWS -> %q, want wx1111111111111111", got)
+	}
+	// Explicit appid wins over session_id.
+	if got := svc.appIDForArgs(map[string]any{"appid": "wx9999999999999999", "session_id": "sidA"}); got != "wx9999999999999999" {
+		t.Fatalf("explicit appid -> %q", got)
+	}
+}
+
+func TestValidateJumpArgsSessionID(t *testing.T) {
+	parsed, err := validateJumpArgs(map[string]any{
+		"target_appid": "wx1234567890abcdef",
+		"session_id":   "sid-abc_123",
+	})
+	if err != nil || parsed.SessionID != "sid-abc_123" {
+		t.Fatalf("expected valid session_id, got %+v err=%v", parsed, err)
+	}
+	if _, err := validateJumpArgs(map[string]any{
+		"target_appid": "wx1234567890abcdef",
+		"session_id":   "../escape",
+	}); err == nil {
+		t.Fatal("expected invalid session_id to be rejected")
+	}
+}

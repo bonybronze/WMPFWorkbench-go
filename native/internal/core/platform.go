@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"wmpfworkbench/internal/cdp"
 )
 
 // platform.spoof talks to tools/native_platform_hook.js, which runs inside the
@@ -99,6 +101,41 @@ func (s *Service) androidModeEnabled() bool {
 	return true
 }
 
+// syncPlatformSpoofAll installs or clears the JS platform spoof wrapper across
+// all pooled/active CDP connections so concurrent mini-programs stay in step
+// with the global native flag.
+func (s *Service) syncPlatformSpoofAll(ctx context.Context, target string) int {
+	if s == nil || s.Dynamic == nil {
+		return 0
+	}
+	s.mu.Lock()
+	conns := []*cdp.Session{}
+	seen := map[*cdp.Session]bool{}
+	for _, conn := range s.cdpPool {
+		if conn != nil && !seen[conn] {
+			seen[conn] = true
+			conns = append(conns, conn)
+		}
+	}
+	if s.session != nil && !seen[s.session] {
+		conns = append(conns, s.session)
+	}
+	s.mu.Unlock()
+	if len(conns) == 0 {
+		if _, err := s.Dynamic.PlatformSpoofInstall(ctx, target); err == nil {
+			return 1
+		}
+		return 0
+	}
+	synced := 0
+	for _, conn := range conns {
+		if _, err := s.Dynamic.WithCDP(conn).PlatformSpoofInstall(ctx, target); err == nil {
+			synced++
+		}
+	}
+	return synced
+}
+
 // syncAndroidMode mirrors the switch into the native hook flag and the miniapp
 // JS wrapper. Safe to call repeatedly: the hook polls the flag, and re-evaluating
 // the wrapper only replaces its target.
@@ -113,9 +150,7 @@ func (s *Service) syncAndroidMode(ctx context.Context) {
 	if err := os.WriteFile(platformFlagPath(), []byte(value), 0600); err != nil {
 		return
 	}
-	if s.Dynamic != nil {
-		_, _ = s.Dynamic.PlatformSpoofInstall(ctx, platformTargetFromFlag())
-	}
+	s.syncPlatformSpoofAll(ctx, platformTargetFromFlag())
 }
 
 // platformSpoof implements the platform.spoof MCP tool. A bare call only reads
@@ -151,8 +186,6 @@ func (s *Service) platformSpoof(ctx context.Context, args platformArgs) (any, er
 	if s != nil && s.Config != nil {
 		_, _ = s.Config.Update(ctx, map[string]any{"android_mode": value == "android"})
 	}
-	if s != nil && s.Dynamic != nil {
-		_, _ = s.Dynamic.PlatformSpoofInstall(ctx, platformTargetFromFlag())
-	}
+	result["sessions_synced"] = s.syncPlatformSpoofAll(ctx, platformTargetFromFlag())
 	return result, nil
 }

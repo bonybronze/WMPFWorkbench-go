@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -15,6 +16,7 @@ var wxAppIDPattern = regexp.MustCompile(`^wx[0-9a-f]{16}$`)
 type jumpArgs struct {
 	TargetAppID string
 	TimeoutMS   int
+	SessionID   string
 }
 
 func validateJumpArgs(args map[string]any) (jumpArgs, error) {
@@ -22,6 +24,17 @@ func validateJumpArgs(args map[string]any) (jumpArgs, error) {
 	out.TargetAppID, _ = args["target_appid"].(string)
 	if !wxAppIDPattern.MatchString(out.TargetAppID) {
 		return out, errors.New("target_appid must match wx + 16 lowercase hex characters")
+	}
+	if raw, ok := args["session_id"]; ok && raw != nil {
+		sid, ok := raw.(string)
+		if !ok {
+			return out, errors.New("session_id must be a string")
+		}
+		sid = strings.TrimSpace(sid)
+		if sid != "" && !validSessionID(sid) {
+			return out, errors.New("session_id 无效")
+		}
+		out.SessionID = sid
 	}
 	out.TimeoutMS = 20000
 	if raw, ok := args["timeout_ms"]; ok {

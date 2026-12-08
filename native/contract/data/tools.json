@@ -70,6 +70,11 @@
           "title": "AppID",
           "type": "string",
           "description": "目标 AppID"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "title": "参数",
@@ -78,7 +83,7 @@
   },
   {
     "name": "launch",
-    "description": "独立启动或二跳启动小程序。\n\nappid 必填。已收录 appid 可本地直接启动；未收录 appid 会自动走 two_hop，通过本地跳板小程序下载并打开目标。\nwait_ready=true 会等待目标 devtools.Start + setup；restart_on_failure 可对可恢复失败自动重启一次。\n二跳目标完成后，用 runtime_status 或 package.resolve 查看 active_appid 和本地包来源。\n\nandroid_mode 与 GUI「搜索与打开」的「以安卓模式打开」勾选框是同一个持久开关：默认开启，小程序侧看到 platform=android（用于绕过手机端限制），关掉则恢复 windows。省略该参数时沿用已保存的选择。",
+    "description": "独立启动或二跳启动小程序。\n\nappid 必填。已收录 appid 可本地直接启动；未收录 appid 会自动走 two_hop，通过本地跳板小程序下载并打开目标。\nwait_ready=true 会等待目标 devtools.Start + setup；restart_on_failure 可对可恢复失败自动重启一次。\n二跳目标完成后，用 runtime_status 或 package.resolve 查看 active_appid 和本地包来源。\n\nandroid_mode 与 GUI「搜索与打开」的「以安卓模式打开」勾选框是同一个持久开关：默认开启，小程序侧看到 platform=android（用于绕过手机端限制），关掉则恢复 windows。省略该参数时沿用已保存的选择。\n\n支持同账号多小程序并发启动：共享同一个已登录宿主（不重复登录、不互踢），每个会话分配独立调试端口（cdp_port）并支持按小程序独立控制窗口显隐（launch.hide_window 或 set_window_visibility）。",
     "inputSchema": {
       "properties": {
         "appid": {
@@ -186,6 +191,35 @@
     }
   },
   {
+    "name": "set_window_visibility",
+    "description": "实时切换指定运行中小程序会话的窗口显示/隐藏状态，无需重启，不影响同一共享宿主上的其他并发小程序。\n\nhide=true 隐藏该小程序窗口，hide=false 恢复显示。省略 session_id 时作用于当前活动会话。",
+    "inputSchema": {
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
+        },
+        "hide": {
+          "title": "隐藏窗口",
+          "type": "boolean",
+          "description": "true 隐藏该小程序窗口，false 显示/恢复窗口"
+        }
+      },
+      "required": [
+        "hide"
+      ],
+      "title": "参数",
+      "type": "object",
+      "examples": [
+        {
+          "session_id": "dcab897ae2daa608",
+          "hide": true
+        }
+      ]
+    }
+  },
+  {
     "name": "jump_mini_program",
     "description": "在已运行的小程序内发起跳转；native hook 在 native JSAPI 层改写目标 AppID，无需按钮/坐标/确认弹窗。target_appid 必填（wx+16 位小写十六进制），timeout_ms 默认 20000。跳转成功后 active_appid 切换，CDP 继续路由到新目标。需要先 launch 并 cdp_connect。",
     "inputSchema": {
@@ -202,6 +236,11 @@
           "default": 20000,
           "title": "超时毫秒",
           "description": "等待目标变为 active 的超时（1000-120000）"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -211,7 +250,7 @@
   },
   {
     "name": "platform.spoof",
-    "description": "切换 native 层的平台标识，让按「手机端/桌面端」分流的小程序在桌面调试时也能按手机环境运行。\n\nWMPF 的 wx.getSystemInfo、wx.getSystemInfoAsync 与渲染层 wx.getPlatform 都不计算平台值，而是复制同一份 .rdata 字面量 \"windows\"（flue.dll 5.10.7300.414 → flue+0xB1F15A6，7 字节）。本工具经 native hook（tools/native_platform_hook.js，随宿主浏览器进程加载）原地改写这 7 个字节，appservice 与渲染层因此同时生效；替换值必须同为 7 字节（setPlatform 调用点硬编码 len=7），故只接受 android。\n\n开关是持久文件开关 wmpf-mobile-platform.flag，hook 每 200ms 轮询并热应用/回滚，切换后无需重启小程序；hook 在写入前后各校验一次字面量，运行时不匹配则拒绝改写并上报错误。\n\n用法：\n- 开启：{\"value\":\"android\"}。\n- 关闭：{\"value\":\"off\"}（等价于 0 或 windows）。\n- 只读状态：{}（不修改开关）。\n\n验证：开启后取渲染层 iframe 的 wx.getPlatform() 应为 android；也可用 wxapi.list 查看 getSystemInfoAsync 的 bridge 结果里 platform 字段。\n返回：enabled=开关当前是否开启；platform=当前生效的平台值；flag/flag_path=开关文件内容与路径；changed=本次是否改写。",
+    "description": "切换 native 层的平台标识，让按「手机端/桌面端」分流的小程序在桌面调试时也能按手机环境运行。\n\nWMPF 的 wx.getSystemInfo、wx.getSystemInfoAsync 与渲染层 wx.getPlatform 都不计算平台值，而是复制同一份 .rdata 字面量 \"windows\"（flue.dll 5.10.7300.414 → flue+0xB1F15A6，7 字节）。本工具经 native hook（tools/native_platform_hook.js，随宿主浏览器进程加载）原地改写这 7 个字节，appservice 与渲染层因此同时生效；替换值必须同为 7 字节（setPlatform 调用点硬编码 len=7），故只接受 android。\n\n开关是持久文件开关 wmpf-mobile-platform.flag，hook 每 200ms 轮询并热应用/回滚，切换后无需重启小程序；hook 在写入前后各校验一次字面量，运行时不匹配则拒绝改写并上报错误。\n\n用法：\n- 开启：{\"value\":\"android\"}。\n- 关闭：{\"value\":\"off\"}（等价于 0 或 windows）。\n- 只读状态：{}（不修改开关）。\n\n验证：开启后取渲染层 iframe 的 wx.getPlatform() 应为 android；也可用 wxapi.list 查看 getSystemInfoAsync 的 bridge 结果里 platform 字段。\n返回：enabled=开关当前是否开启；platform=当前生效的平台值；flag/flag_path=开关文件内容与路径；changed=本次是否改写。\n\n该开关作用于全局原生标志，切换时会同步刷新所有已连接并发会话的 JS 包装。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -543,6 +582,11 @@
           "type": "string",
           "title": "快照 ID",
           "description": "snapshot 用：hit 返回的 snapshot_id，省略则取最新"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -625,6 +669,11 @@
           "type": "string",
           "title": "响应体",
           "description": "fulfill 用"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -917,6 +966,11 @@
             "all"
           ],
           "description": "只返回该级别；error 包含 assert，省略返回全部"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       }
     }
@@ -932,6 +986,11 @@
           "type": "string",
           "title": "表达式",
           "description": "要执行的 JS 表达式"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -1394,7 +1453,13 @@
     "description": "安装 wx.cloud.callFunction 运行期捕获 Hook；默认会自动安装，通常不需要手动调用。",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
+        }
+      }
     }
   },
   {
@@ -1402,7 +1467,13 @@
     "description": "列出当前会话已捕获的云函数调用。",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
+        }
+      }
     }
   },
   {
@@ -1421,6 +1492,11 @@
           "description": "参数对象",
           "default": "{}",
           "title": "参数对象"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -1604,7 +1680,13 @@
     "description": "重新安装所有启用脚本到当前目标。",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
+        }
+      }
     }
   },
   {
@@ -1627,6 +1709,11 @@
           "type": "boolean",
           "description": "不传表示保持当前状态；传入布尔值立即修改",
           "title": "捕获 native bridge"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       }
     }
@@ -1648,6 +1735,11 @@
             "bridge"
           ],
           "title": "分类"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       }
     }
@@ -1674,6 +1766,11 @@
           "description": "参数对象",
           "default": "{}",
           "title": "参数对象"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -1695,7 +1792,13 @@
     "description": "从 __wxConfig 读取当前小程序的路由清单和分类。",
     "inputSchema": {
       "type": "object",
-      "properties": {}
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
+        }
+      }
     }
   },
   {
@@ -1714,6 +1817,11 @@
           "description": "导航方式：reLaunch/switchTab/redirectTo/navigateTo；省略时按安全回退链选择",
           "default": "",
           "title": "方法"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -1732,6 +1840,11 @@
           "description": "是否启用",
           "default": "false",
           "title": "是否启用"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       }
     }
@@ -1797,6 +1910,11 @@
           "type": "string",
           "description": "路径",
           "title": "路径"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       }
     }
@@ -1819,6 +1937,11 @@
           "type": "string",
           "description": "目标 AppID",
           "title": "AppID"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       }
     }
@@ -1835,6 +1958,11 @@
             "type": "string"
           },
           "description": "要删除的记录 ID 列表"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [
@@ -1854,6 +1982,11 @@
             "type": "string"
           },
           "description": "要删除的记录 ID 列表"
+        },
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前活动会话"
         }
       },
       "required": [

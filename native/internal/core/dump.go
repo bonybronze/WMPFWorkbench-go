@@ -52,10 +52,7 @@ func (s *Service) exportDir() (string, error) {
 // exportPackage enqueues a background export task and returns a task id
 // immediately. Progress is polled via export_status.
 func (s *Service) exportPackage(ctx context.Context, args map[string]any) (any, error) {
-	appid := strings.TrimSpace(str(args, "appid"))
-	if appid == "" {
-		appid = s.activeAppID()
-	}
+	appid := s.appIDForArgs(args)
 	username := strings.TrimSpace(str(args, "username"))
 	if appid == "" && username == "" {
 		return map[string]any{"ok": false, "grade": "blocked", "reason": "appid 或 username 必填"}, nil

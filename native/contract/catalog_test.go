@@ -36,4 +36,33 @@ func TestFrozenCatalog(t *testing.T) {
 	if !seen["cdp_events"] {
 		t.Fatal("missing event tool")
 	}
+	if !seen["set_window_visibility"] {
+		t.Fatal("missing set_window_visibility tool for per-applet window control")
+	}
+	mustSupportSessionID := []string{
+		"close_runtime", "set_window_visibility", "jump_mini_program", "confirm_phone_dialog",
+		"cdp_connect", "cdp_select", "cdp_evaluate", "cdp_send", "cdp_events", "cdp_scripts",
+		"cdp.breakpoint", "fetch", "network", "console.list", "console.eval",
+		"cloud_capture.install", "cloud_capture.list", "cloud_capture.replay", "cloud_capture.delete",
+		"wxapi.capture", "wxapi.list", "wxapi.replay", "wxapi.delete",
+		"route.list", "route.navigate", "route.guard", "userscript.reload",
+		"get_app_detail", "extract_api_surface", "decrypt_wxapkg", "export_mini_program",
+		"scan.run", "package.resolve",
+	}
+	byName := map[string]Tool{}
+	for _, tool := range tools {
+		byName[tool.Name] = tool
+	}
+	for _, name := range mustSupportSessionID {
+		tool, ok := byName[name]
+		if !ok {
+			t.Fatalf("expected tool %s in catalog", name)
+		}
+		var schema map[string]any
+		_ = json.Unmarshal(tool.InputSchema, &schema)
+		props, _ := schema["properties"].(map[string]any)
+		if props == nil || props["session_id"] == nil {
+			t.Fatalf("tool %s must declare session_id in inputSchema.properties", name)
+		}
+	}
 }

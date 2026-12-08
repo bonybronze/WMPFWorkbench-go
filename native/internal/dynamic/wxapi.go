@@ -145,6 +145,7 @@ func (m *Manager) WxapiReplay(ctx context.Context, args map[string]any) (any, er
 	}
 	data := objectArgs(args)
 	delete(data, "api")
+	delete(data, "session_id")
 	expr := ""
 	if api == "wx.request" || api == "request" {
 		expr = fmt.Sprintf("(() => { window.__wmpfWxReplay=null; let wx=null; const visit=w=>{try{if(w&&w.wx&&typeof w.wx.request==='function')wx=w.wx;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!wx)return false; wx.request(Object.assign(%s,{success:r=>window.__wmpfWxReplay={ok:true,result:r},fail:e=>window.__wmpfWxReplay={ok:false,error:String(e&&e.errMsg||e)}}));return true; })()", jsObject(data))

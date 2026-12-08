@@ -97,17 +97,79 @@ func (s *Service) launchListing(ctx context.Context, target string) (launch.List
 }
 
 func (s *Service) activeAppID() string {
+	if _, appid := s.activeLaunch(); appid != "" {
+		return appid
+	}
 	rows := s.Sessions()
 	for i := len(rows) - 1; i >= 0; i-- {
 		state, _ := rows[i]["state"].(string)
 		if state == "closed" || state == "error" {
 			continue
 		}
+		if id, _ := rows[i]["active_appid"].(string); id != "" {
+			return id
+		}
 		if id, _ := rows[i]["appid"].(string); id != "" {
 			return id
 		}
 	}
 	return ""
+}
+
+// appIDForArgs resolves the target appid from explicit appid, explicit
+// session_id (never silently falling back to another session when session_id is
+// explicitly given), or the currently selected/active session.
+func (s *Service) appIDForArgs(args map[string]any) string {
+	if id := strings.TrimSpace(str(args, "appid")); id != "" {
+		return id
+	}
+	if sid := strings.TrimSpace(str(args, "session_id")); sid != "" {
+		return s.sessionActiveAppID(sid)
+	}
+	return s.activeAppID()
+}
+
+// resolveRunningSessionID returns the target running session_id for tools that
+// accept an optional session_id, preferring explicit session_id, then the
+// currently selected CDP session, then the latest non-closed runtime session.
+func (s *Service) resolveRunningSessionID(args map[string]any) (string, map[string]any, error) {
+	sid := strings.TrimSpace(str(args, "session_id"))
+	rows := s.Sessions()
+	if sid != "" {
+		if !validSessionID(sid) {
+			return "", nil, errors.New("session_id 无效")
+		}
+		for _, row := range rows {
+			if str(row, "session_id") == sid {
+				state := str(row, "state")
+				if state == "closed" || state == "error" {
+					return sid, row, errors.New("会话已关闭或处于错误状态")
+				}
+				return sid, row, nil
+			}
+		}
+		return sid, nil, errors.New("找不到此会话")
+	}
+	if activeSID, _ := s.activeLaunch(); activeSID != "" && validSessionID(activeSID) {
+		for _, row := range rows {
+			if str(row, "session_id") == activeSID {
+				state := str(row, "state")
+				if state != "closed" && state != "error" {
+					return activeSID, row, nil
+				}
+			}
+		}
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		state := str(rows[i], "state")
+		if state == "closed" || state == "error" {
+			continue
+		}
+		if id := str(rows[i], "session_id"); id != "" {
+			return id, rows[i], nil
+		}
+	}
+	return "", nil, errors.New("当前没有运行中的小程序会话")
 }
 
 func (s *Service) listingState(ctx context.Context, id string) (launch.Listing, bool) {
@@ -534,7 +596,7 @@ func (s *Service) scanRun(ctx context.Context, args map[string]any) (any, error)
 	root := strings.TrimSpace(str(args, "path"))
 	appid, version := "", ""
 	if root == "" {
-		appid = s.activeAppID()
+		appid = s.appIDForArgs(args)
 		if appid == "" {
 			return map[string]any{"ok": false, "reason": "当前没有打开的小程序，无法确定扫描目标"}, nil
 		}
@@ -1351,10 +1413,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "index":
 		return s.index(ctx, args)
 	case "get_app_detail":
-		id := str(args, "appid")
-		if id == "" {
-			id = s.activeAppID()
-		}
+		id := s.appIDForArgs(args)
 		if id == "" {
 			return nil, errors.New("appid 为空且当前没有活动会话")
 		}
@@ -1387,10 +1446,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		return map[string]any{"appid": id, "display_appid": id, "listing_state": listing.State, "listing_reason": listing.Reason, "listed": listing.Listed, "launch_mode_hint": map[bool]string{true: "direct", false: "two_hop"}[listing.Listed], "package_source": packageSource, "indexed": indexed, "packages": pk, "package_bytes": total, "packages_all_encrypted": all, "plaintext_file_count": pt.PlaintextFiles, "base_library": libs}, nil
 	case "extract_api_surface":
-		id := str(args, "appid")
-		if id == "" {
-			id = s.activeAppID()
-		}
+		id := s.appIDForArgs(args)
 		listing, _ := s.listingState(ctx, id)
 		row, err := source.API(ctx, s.Paths, id, integer(args, "limit"), integer(args, "offset"))
 		if row == nil {
@@ -1402,10 +1458,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "decrypt_wxapkg":
 		switch str(args, "action") {
 		case "start":
-			id := str(args, "appid")
-			if id == "" {
-				id = s.activeAppID()
-			}
+			id := s.appIDForArgs(args)
 			return s.Jobs.Start(wxapkg.Options{AppID: id, OutDir: str(args, "out_dir"), Version: str(args, "version"), Source: str(args, "source"), Restore: boolean(args, "restore"), Pretty: boolean(args, "pretty"), Timeout: integer(args, "timeout")}), nil
 		case "status":
 			return s.Jobs.Status(str(args, "task_id")), nil
@@ -1684,6 +1737,29 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return map[string]any{"ok": false, "session_id": sid, "state": "unknown", "reason": "找不到此会话"}, nil
 		}
 		return s.closeSessionResources(ctx, sid)
+	case "set_window_visibility":
+		hide, ok := args["hide"].(bool)
+		if !ok {
+			return nil, errors.New("hide 必须为布尔值")
+		}
+		sid, row, err := s.resolveRunningSessionID(args)
+		if err != nil {
+			return map[string]any{"ok": false, "session_id": sid, "error": err.Error()}, nil
+		}
+		if err := s.SetSessionWindowHidden(sid, hide); err != nil {
+			return map[string]any{"ok": false, "session_id": sid, "error": err.Error()}, nil
+		}
+		appid := s.sessionActiveAppID(sid)
+		if appid == "" && row != nil {
+			appid = str(row, "appid")
+		}
+		return map[string]any{
+			"ok":          true,
+			"session_id":  sid,
+			"appid":       appid,
+			"hide_window": hide,
+			"visible":     !hide,
+		}, nil
 	case "cdp_local_targets":
 		return s.targets(ctx, str(args, "base"))
 	case "cdp_connect":
@@ -1854,7 +1930,11 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.dynamicForArgs(ctx, args).UserscriptReload(ctx)
+		dyn := s.dynamicForArgs(ctx, args)
+		if appid := s.appIDForArgs(args); appid != "" {
+			return dyn.UserscriptReloadFor(ctx, appid)
+		}
+		return dyn.UserscriptReload(ctx)
 	case "wxapi.capture":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
@@ -1914,10 +1994,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		return s.Dynamic.ScanReport()
 	case "package.resolve":
-		id := str(args, "appid")
-		if id == "" {
-			id = s.activeAppID()
-		}
+		id := s.appIDForArgs(args)
 		if id == "" {
 			return nil, errors.New("appid 为空且当前没有活动会话")
 		}

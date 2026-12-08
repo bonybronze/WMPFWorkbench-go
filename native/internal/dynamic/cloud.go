@@ -77,6 +77,7 @@ func (m *Manager) CloudReplay(ctx context.Context, args map[string]any) (any, er
 	}
 	data := objectArgs(args)
 	delete(data, "name")
+	delete(data, "session_id")
 	expr := fmt.Sprintf(`(() => { window.__wmpfCloudReplay=null; let cloud=null; const visit=w=>{try{if(w&&w.wx&&w.wx.cloud&&typeof w.wx.cloud.callFunction==='function')cloud=w.wx.cloud;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!cloud)return false; const p=cloud.callFunction({name:%s,data:%s}); p.then(r=>{window.__wmpfCloudReplay={ok:true,result:r};}).catch(e=>{window.__wmpfCloudReplay={ok:false,error:String(e&&e.message||e)};}); return true; })()`, jsString(name), jsObject(data))
 	value, err := m.Eval(ctx, expr)
 	if err != nil || value != true {
