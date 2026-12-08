@@ -13,7 +13,7 @@ import (
 // structured, ready-to-read shape: level, text, typed args and the call site.
 // It is a convenience layer over cdp_events for the most common debugging task.
 func (s *Service) consoleList(ctx context.Context, args map[string]any) (any, error) {
-	conn := s.current()
+	conn := s.connForArgs(ctx, args)
 	if conn == nil {
 		return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
 	}
@@ -155,7 +155,7 @@ func (s *Service) consoleEval(ctx context.Context, args map[string]any) (any, er
 	if expression == "" {
 		return map[string]any{"ok": false, "error": "expression 必填"}, nil
 	}
-	conn := s.current()
+	conn := s.connForArgs(ctx, args)
 	if conn == nil {
 		return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
 	}

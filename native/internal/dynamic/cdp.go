@@ -22,12 +22,26 @@ type CDP interface {
 type Manager struct {
 	root string
 	cdp  func() CDP
-	mu   sync.Mutex
+	mu   *sync.Mutex
 }
 
 func New(root string, cdp func() CDP) *Manager {
 	_ = os.MkdirAll(root, 0700)
-	return &Manager{root: root, cdp: cdp}
+	return &Manager{root: root, cdp: cdp, mu: &sync.Mutex{}}
+}
+
+// WithCDP returns a lightweight Manager view sharing the same storage root and
+// lock but pinned to a specific CDP connection, so concurrent sessions never
+// inject scripts or evaluate against another active session's bridge.
+func (m *Manager) WithCDP(conn CDP) *Manager {
+	if m == nil {
+		return nil
+	}
+	mu := m.mu
+	if mu == nil {
+		mu = &sync.Mutex{}
+	}
+	return &Manager{root: m.root, cdp: func() CDP { return conn }, mu: mu}
 }
 
 func (m *Manager) path(name string) string { return filepath.Join(m.root, name) }

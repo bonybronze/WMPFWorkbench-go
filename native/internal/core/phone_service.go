@@ -39,11 +39,12 @@ func (s *Service) confirmPhoneDialog(ctx context.Context, args phoneArgs) (any, 
 		return result, nil
 	}
 
+	controlID := s.hostControlID(args.SessionID)
 	// Clear any stale result first so an earlier call can never confirm this one.
-	for _, path := range phoneControlPaths("wmpf-phone-result", args.SessionID) {
+	for _, path := range phoneControlPaths("wmpf-phone-result", controlID) {
 		_ = os.Remove(path)
 	}
-	actionPaths := phoneActionPaths(args.SessionID)
+	actionPaths := phoneActionPaths(controlID)
 	token := phoneToken(args.Action)
 	for _, path := range actionPaths {
 		if err := os.WriteFile(path, []byte(token+"\n"), 0600); err != nil {
@@ -63,7 +64,7 @@ func (s *Service) confirmPhoneDialog(ctx context.Context, args phoneArgs) (any, 
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		if matchPhoneResult(args.SessionID, token) {
+		if matchPhoneResult(controlID, token) {
 			result["confirmed"] = true
 			result["result"] = args.Action
 			return result, nil

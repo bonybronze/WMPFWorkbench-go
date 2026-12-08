@@ -41,6 +41,33 @@ type Runtime interface {
 	Close()
 }
 
+type sharedHostController interface {
+	IsSharedHostSession(sessionID string) bool
+	HostControlID(sessionID string) string
+	AcquireBridgeJump(ctx context.Context, accountKey string) (func(), error)
+	SetRoutePort(sessionID, appid string, targetPort int) error
+	ClearRoutePort(sessionID, appid string) error
+	SetAppWindowHidden(sessionID, appid string, hidden bool) (bool, error)
+	CloseAppletOnHost(sessionID, appid string) (bool, error)
+}
+
+func (s *Service) sharedHost() sharedHostController {
+	if s == nil || s.Runtime == nil {
+		return nil
+	}
+	sh, _ := s.Runtime.(sharedHostController)
+	return sh
+}
+
+func (s *Service) hostControlID(sid string) string {
+	if sh := s.sharedHost(); sh != nil && sid != "" {
+		if cid := sh.HostControlID(sid); cid != "" {
+			return cid
+		}
+	}
+	return sid
+}
+
 // session IDs are only ever used as a filename fragment. Deny separators,
 // drive letters and dot-only names so a caller cannot reach outside TempDir.
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._@-]{1,128}$`)
@@ -137,7 +164,10 @@ func (s *Service) sessionWebsocket(id string) string {
 }
 
 func (s *Service) directJump(ctx context.Context, target string) error {
-	conn := s.current()
+	return s.directJumpOn(ctx, s.current(), target)
+}
+
+func (s *Service) directJumpOn(ctx context.Context, conn *cdp.Session, target string) error {
 	if conn == nil {
 		return errors.New("CDP 未连接，无法直接跳转")
 	}
@@ -306,8 +336,23 @@ func (s *Service) closeSessionResources(ctx context.Context, sid string) (any, e
 		clearPhoneDialogForSession(sid)
 	}
 	var closingConn *cdp.Session
+	var closingNet *NetworkTool
+	var closingFetch *FetchTool
 	s.mu.Lock()
 	delete(s.twoHop, sid)
+	if closingWS != "" {
+		if s.networks != nil {
+			closingNet = s.networks[closingWS]
+			delete(s.networks, closingWS)
+		}
+		if s.fetches != nil {
+			closingFetch = s.fetches[closingWS]
+			delete(s.fetches, closingWS)
+		}
+		if s.breakpointsMap != nil {
+			delete(s.breakpointsMap, closingWS)
+		}
+	}
 	if closingWS != "" && s.cdpPool != nil {
 		closingConn = s.cdpPool[closingWS]
 		delete(s.cdpPool, closingWS)
@@ -322,6 +367,12 @@ func (s *Service) closeSessionResources(ctx context.Context, sid string) (any, e
 		}
 	}
 	s.mu.Unlock()
+	if closingFetch != nil {
+		closingFetch.Stop()
+	}
+	if closingNet != nil {
+		closingNet.Stop()
+	}
 	if closingConn != nil {
 		closingConn.Close()
 	}
@@ -360,11 +411,49 @@ func (s *Service) markTwoHop(sessionID string, fn func(*twoHopSession)) {
 	s.twoHop[sessionID] = hop
 }
 
+func (s *Service) sessionActiveAppID(sessionID string) string {
+	s.mu.Lock()
+	hop, hasHop := s.twoHop[sessionID]
+	s.mu.Unlock()
+	if hasHop && hop.TargetActive && hop.RequestedAppID != "" {
+		return hop.RequestedAppID
+	}
+	for _, row := range s.Sessions() {
+		if str(row, "session_id") == sessionID {
+			if active := str(row, "active_appid"); active != "" {
+				return active
+			}
+			return str(row, "appid")
+		}
+	}
+	if hasHop {
+		if hop.TargetActive && hop.RequestedAppID != "" {
+			return hop.RequestedAppID
+		}
+		return hop.LauncherAppID
+	}
+	return ""
+}
+
 // SetSessionWindowHidden toggles visibility of owned mini-program windows for a
-// running session via the worker's control files, without restarting the bridge.
+// running session via the shared-host per-appid window policy (when available)
+// or the legacy worker control files, without restarting the bridge.
 func (s *Service) SetSessionWindowHidden(sessionID string, hidden bool) error {
 	if !validSessionID(sessionID) {
 		return errors.New("session_id 无效")
+	}
+	if sh := s.sharedHost(); sh != nil && sh.IsSharedHostSession(sessionID) {
+		activeApp := s.sessionActiveAppID(sessionID)
+		handled, err := sh.SetAppWindowHidden(sessionID, activeApp, hidden)
+		if err != nil {
+			return err
+		}
+		if handled {
+			s.markTwoHop(sessionID, func(h *twoHopSession) {
+				h.TargetRevealed = !hidden
+			})
+			return nil
+		}
 	}
 	modePath := filepath.Join(os.TempDir(), "wmpf-window-mode-"+sessionID+".txt")
 	unhidePath := filepath.Join(os.TempDir(), "wmpf-unhide-"+sessionID+".flag")
@@ -397,9 +486,22 @@ func (s *Service) SetSessionWindowHidden(sessionID string, hidden bool) error {
 // briefly after CloseApplet lets the bridge HWND close before restoring windows
 // so the bridge never flashes on screen.
 func (s *Service) finishTwoHopWindow(ctx context.Context, sid string, hop *twoHopSession) {
-	s.closeBridgeSession(sid, hop.LauncherAppID)
+	closedOnShared := false
+	if sh := s.sharedHost(); sh != nil && sh.IsSharedHostSession(sid) {
+		if handled, err := sh.CloseAppletOnHost(sid, hop.LauncherAppID); err == nil && handled {
+			closedOnShared = true
+		}
+	}
+	if !closedOnShared {
+		s.closeBridgeSession(sid, hop.LauncherAppID)
+	}
+	clearNativeJumpHookForSession(s.hostControlID(sid))
 	hop.TargetActive = true
 	hop.BridgeClosed = true
+	s.markTwoHop(sid, func(h *twoHopSession) {
+		h.TargetActive = true
+		h.BridgeClosed = true
+	})
 	if !hop.UserHideWindow {
 		timer := time.NewTimer(350 * time.Millisecond)
 		select {
@@ -553,11 +655,14 @@ type Service struct {
 	connectionCheck func(*cdp.Session) bool
 	// breakpoints manages the cdp.breakpoint tool state (breakpoint ids,
 	// event cursor and pause state). It is independent of CDP connections.
-	breakpoints *BreakpointTool
-	fetch       *FetchTool
-	network     *NetworkTool
-	netDB       *netdb.Store
-	maintStop   chan struct{}
+	breakpoints    *BreakpointTool
+	fetch          *FetchTool
+	network        *NetworkTool
+	breakpointsMap map[string]*BreakpointTool
+	fetches        map[string]*FetchTool
+	networks       map[string]*NetworkTool
+	netDB          *netdb.Store
+	maintStop      chan struct{}
 }
 
 func New(p app.Paths) *Service {
@@ -605,7 +710,7 @@ func New(p app.Paths) *Service {
 	})
 	launchClient := launch.New(a)
 	runtimeManager := hostruntime.New(p, cfg, a)
-	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Wechat: &wechat.Searcher{Exe: wechat.Locate(p.Data), Store: remoteHome}, Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool()}
+	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Wechat: &wechat.Searcher{Exe: wechat.Locate(p.Data), Store: remoteHome}, Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool(), breakpointsMap: map[string]*BreakpointTool{}, fetches: map[string]*FetchTool{}, networks: map[string]*NetworkTool{}}
 	if store, err := netdb.Open(filepath.Join(p.Data, "desktop", "network.db")); err == nil {
 		svc.netDB = store
 		svc.maintStop = make(chan struct{})
@@ -642,7 +747,7 @@ func New(p app.Paths) *Service {
 		}
 		return session
 	})
-	runtimeManager.OnSetup = func(ctx context.Context, appid string) {
+	runtimeManager.OnSetupSession = func(ctx context.Context, sessionID, appid string) {
 		defer func() { _ = recover() }()
 		// Apply the android-mode switch before the wrapper is installed, so a
 		// fresh session starts on the value the GUI checkbox / config carries.
@@ -650,26 +755,20 @@ func New(p app.Paths) *Service {
 		if svc.Dynamic == nil {
 			return
 		}
-		// Only apply scripts against the session that owns appid: if another
-		// session is currently active in multi-bridge mode, do not inject
-		// appid's scripts into the wrong mini-program.
-		if svc.current() == nil {
-			for _, row := range svc.Sessions() {
-				if row["active_appid"] == appid || row["appid"] == appid {
-					if ws, _ := row["cdp_websocket"].(string); ws != "" {
-						dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-						_, _ = svc.connect(dialCtx, ws, "")
-						cancel()
-						break
-					}
-				}
-			}
-		} else if _, activeApp := svc.activeLaunch(); activeApp != "" && activeApp != appid {
+		ws := svc.sessionWebsocket(sessionID)
+		if ws == "" {
 			return
 		}
-		_, _ = svc.Dynamic.UserscriptReloadFor(ctx, appid)
-		_, _ = svc.Dynamic.CloudInstall(ctx)
-		_, _ = svc.Dynamic.WxapiCapture(ctx, map[string]any{"request": true, "storage": true, "bridge": true})
+		dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		conn, err := svc.ensureSessionConn(dialCtx, ws)
+		cancel()
+		if err != nil || conn == nil {
+			return
+		}
+		dyn := svc.Dynamic.WithCDP(conn)
+		_, _ = dyn.UserscriptReloadFor(ctx, appid)
+		_, _ = dyn.CloudInstall(ctx)
+		_, _ = dyn.WxapiCapture(ctx, map[string]any{"request": true, "storage": true, "bridge": true})
 	}
 	// Materialise the default switch (ON) once at startup so a launch that never
 	// touches the GUI, e.g. a bare MCP client, still opens applets as Android.
@@ -697,12 +796,33 @@ func (s *Service) Close() {
 	if s.session != nil && !seen[s.session] {
 		toClose = append(toClose, s.session)
 	}
+	var allNets []*NetworkTool
+	var allFetches []*FetchTool
+	for _, n := range s.networks {
+		if n != nil {
+			allNets = append(allNets, n)
+		}
+	}
+	for _, f := range s.fetches {
+		if f != nil {
+			allFetches = append(allFetches, f)
+		}
+	}
+	s.networks = nil
+	s.fetches = nil
+	s.breakpointsMap = nil
 	s.cdpPool = nil
 	s.session = nil
 	s.activeWS = ""
 	s.mu.Unlock()
 	if maintStop != nil {
 		close(maintStop)
+	}
+	for _, f := range allFetches {
+		f.Stop()
+	}
+	for _, n := range allNets {
+		n.Stop()
 	}
 	if s.fetch != nil {
 		s.fetch.Stop()
@@ -796,8 +916,13 @@ func (s *Service) activeSessionKey() string {
 // activeLaunch returns the running session id and appid for the active bridge.
 // Falls back to the bridge address when no session row matches.
 func (s *Service) activeLaunch() (string, string) {
-	ws := s.activeSessionKey()
-	if s.Runtime == nil {
+	return s.launchForWS(s.activeSessionKey())
+}
+
+// launchForWS returns the running session id and active appid for a specific
+// bridge websocket URL.
+func (s *Service) launchForWS(ws string) (string, string) {
+	if s.Runtime == nil || ws == "" {
 		return ws, ""
 	}
 	for _, row := range s.Sessions() {
@@ -809,6 +934,56 @@ func (s *Service) activeLaunch() (string, string) {
 		}
 	}
 	return ws, ""
+}
+
+// ensureSessionConn dials or reuses the pooled CDP connection for ws without
+// switching the user's active session when another bridge is already selected.
+func (s *Service) ensureSessionConn(ctx context.Context, ws string) (*cdp.Session, error) {
+	if ws == "" {
+		return nil, errors.New("websocket 地址为空")
+	}
+	if !isLoopbackCDPURL(ws) {
+		return nil, errors.New("CDP 连接仅允许本机回环地址（127.0.0.1 / localhost / ::1）")
+	}
+	s.connection.Lock()
+	defer s.connection.Unlock()
+	s.mu.Lock()
+	existing := s.cdpPool[ws]
+	s.mu.Unlock()
+	if existing != nil && s.reusable(ctx, existing) {
+		return existing, nil
+	}
+	conn, err := cdp.Dial(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	version, err := conn.Send(ctx, "Runtime.evaluate", map[string]any{"expression": "navigator.userAgent", "returnByValue": true}, "")
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	var response map[string]any
+	_ = json.Unmarshal(version, &response)
+	result, _ := response["result"].(map[string]any)
+	s.mu.Lock()
+	if s.cdpPool == nil {
+		s.cdpPool = map[string]*cdp.Session{}
+	}
+	if s.cdpUA == nil {
+		s.cdpUA = map[string]any{}
+	}
+	previous := s.cdpPool[ws]
+	s.cdpPool[ws] = conn
+	s.cdpUA[ws] = result["value"]
+	if s.session == nil {
+		s.activeWS = ws
+		s.session = conn
+	}
+	s.mu.Unlock()
+	if previous != nil && previous != conn {
+		previous.Close()
+	}
+	return conn, nil
 }
 
 // SelectSession switches the active CDP connection to the specified running
@@ -881,27 +1056,125 @@ func (s *Service) reusable(ctx context.Context, conn *cdp.Session) bool {
 	return err == nil
 }
 
-func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Session {
+func (s *Service) connAndWSForArgs(ctx context.Context, args map[string]any) (*cdp.Session, string) {
 	sid := strings.TrimSpace(str(args, "session_id"))
 	if sid == "" {
-		return s.current()
+		s.mu.Lock()
+		conn, ws := s.session, s.activeWS
+		s.mu.Unlock()
+		return conn, ws
 	}
 	ws := s.sessionWebsocket(sid)
 	if ws == "" {
-		return nil
+		return nil, ""
 	}
-	s.mu.Lock()
-	conn := s.cdpPool[ws]
-	s.mu.Unlock()
-	if conn != nil {
-		return conn
+	conn, err := s.ensureSessionConn(ctx, ws)
+	if err != nil {
+		return nil, ws
 	}
-	if _, err := s.connect(ctx, ws, ""); err != nil {
-		return nil
+	return conn, ws
+}
+
+func (s *Service) connForArgs(ctx context.Context, args map[string]any) *cdp.Session {
+	conn, _ := s.connAndWSForArgs(ctx, args)
+	return conn
+}
+
+func (s *Service) networkFor(conn *cdp.Session, ws string) *NetworkTool {
+	key := ws
+	if key == "" && conn != nil {
+		key = keyOf(conn)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.cdpPool[ws]
+	if key == "" {
+		if s.network == nil {
+			s.network = newNetworkTool()
+		}
+		return s.network
+	}
+	if s.networks == nil {
+		s.networks = map[string]*NetworkTool{}
+	}
+	tool, ok := s.networks[key]
+	if !ok {
+		tool = newNetworkTool()
+		s.networks[key] = tool
+	}
+	tool.mu.Lock()
+	tool.boundConn = conn
+	tool.boundWS = ws
+	tool.mu.Unlock()
+	return tool
+}
+
+func (s *Service) fetchFor(conn *cdp.Session, ws string) *FetchTool {
+	key := ws
+	if key == "" && conn != nil {
+		key = keyOf(conn)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key == "" {
+		if s.fetch == nil {
+			s.fetch = newFetchTool()
+		}
+		return s.fetch
+	}
+	if s.fetches == nil {
+		s.fetches = map[string]*FetchTool{}
+	}
+	tool, ok := s.fetches[key]
+	if !ok {
+		tool = newFetchTool()
+		s.fetches[key] = tool
+	}
+	tool.mu.Lock()
+	tool.boundConn = conn
+	tool.boundWS = ws
+	tool.mu.Unlock()
+	return tool
+}
+
+func (s *Service) breakpointsFor(conn *cdp.Session, ws string) *BreakpointTool {
+	key := ws
+	if key == "" && conn != nil {
+		key = keyOf(conn)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if key == "" {
+		if s.breakpoints == nil {
+			s.breakpoints = newBreakpointTool()
+		}
+		return s.breakpoints
+	}
+	if s.breakpointsMap == nil {
+		s.breakpointsMap = map[string]*BreakpointTool{}
+	}
+	tool, ok := s.breakpointsMap[key]
+	if !ok {
+		tool = newBreakpointTool()
+		s.breakpointsMap[key] = tool
+	}
+	tool.mu.Lock()
+	tool.boundConn = conn
+	tool.mu.Unlock()
+	return tool
+}
+
+func (s *Service) dynamicForArgs(ctx context.Context, args map[string]any) *dynamic.Manager {
+	if s.Dynamic == nil {
+		return nil
+	}
+	if strings.TrimSpace(str(args, "session_id")) == "" {
+		return s.Dynamic
+	}
+	conn := s.connForArgs(ctx, args)
+	if conn == nil {
+		return s.Dynamic.WithCDP(nil)
+	}
+	return s.Dynamic.WithCDP(conn)
 }
 
 func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
@@ -1221,6 +1494,15 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 				return map[string]any{"ok": false, "grade": "blocked",
 					"reason": "未配置可用的跳板小程序（bridge_appid）；请在设置里填入本机已安装小程序的 appid"}, nil
 			}
+			// Serialize two-hop launches per account on shared hosts so two
+			// concurrent unlisted launches never fight over the same bridge appid.
+			if sh := s.sharedHost(); sh != nil {
+				releaseJump, jerr := sh.AcquireBridgeJump(ctx, "")
+				if jerr != nil {
+					return map[string]any{"ok": false, "grade": "blocked", "reason": "等待二跳锁超时或取消", "error": jerr.Error()}, jerr
+				}
+				defer releaseJump()
+			}
 			// Arm the native AppID hook before the bridge host is spawned so the
 			// Frida script can read the real target from the system temp dir.
 			if err := armNativeJumpHook(target); err != nil {
@@ -1267,12 +1549,23 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			}
 			return ""
 		}
+		prepareTwoHopSession := func(sid string) {
+			if sid == "" {
+				return
+			}
+			s.rememberTwoHop(sid, hop)
+			_ = armNativeJumpHookForSession(sid, target)
+			if controlID := s.hostControlID(sid); controlID != "" && controlID != sid {
+				_ = armNativeJumpHookForSession(controlID, target)
+			}
+			if sh := s.sharedHost(); sh != nil && sh.IsSharedHostSession(sid) {
+				_ = sh.SetRoutePort(sid, target, 0)
+				_, _ = sh.SetAppWindowHidden(sid, target, true)
+			}
+		}
 		result, err := launchOnce()
 		if err == nil && twoHop {
-			if sid := sessionID(result); sid != "" {
-				s.rememberTwoHop(sid, hop)
-				_ = armNativeJumpHookForSession(sid, target)
-			}
+			prepareTwoHopSession(sessionID(result))
 		}
 		waitReady, _ := args["wait_ready"].(bool)
 		if err != nil || (!waitReady && !twoHop) {
@@ -1287,8 +1580,21 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		completeTwoHop := func(sid string) (any, error) {
 			var jumpErr error
-			if _, jumpErr = s.connect(ctx, s.sessionWebsocket(sid), ""); jumpErr == nil {
-				jumpErr = s.directJump(ctx, target)
+			ws := s.sessionWebsocket(sid)
+			if _, jumpErr = s.connect(ctx, ws, ""); jumpErr == nil {
+				s.mu.Lock()
+				bridgeConn := s.cdpPool[ws]
+				if bridgeConn == nil {
+					bridgeConn = s.session
+				}
+				s.mu.Unlock()
+				if sh := s.sharedHost(); sh != nil && sh.IsSharedHostSession(sid) {
+					// Ensure target route & hidden policy are written with the bound target_port
+					// right before navigateToMiniProgram fires.
+					_ = sh.SetRoutePort(sid, target, 0)
+					_, _ = sh.SetAppWindowHidden(sid, target, true)
+				}
+				jumpErr = s.directJumpOn(ctx, bridgeConn, target)
 			}
 			if jumpErr == nil {
 				jumpErr = s.waitTargetActive(ctx, sid, target)
@@ -1299,6 +1605,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			row := annotateLaunch(s.freshSessionRow(sid), target, hop)
 			if jumpErr != nil {
 				// Never leave a hidden bridge session running after a failed jump.
+				clearNativeJumpHookForSession(s.hostControlID(sid))
 				s.cleanupFailedSession(sid)
 			}
 			return row, jumpErr
@@ -1353,8 +1660,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		secondSID := sessionID(result)
 		if twoHop && secondSID != "" {
-			s.rememberTwoHop(secondSID, hop)
-			_ = armNativeJumpHookForSession(secondSID, target)
+			prepareTwoHopSession(secondSID)
 		}
 		ready, err = s.waitForReady(ctx, secondSID, twoHop, false)
 		if err == nil {
@@ -1442,7 +1748,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		return s.platformSpoof(ctx, parsed)
 	case "cdp_events":
-		conn := s.current()
+		conn := s.connForArgs(ctx, args)
 		if conn == nil {
 			return map[string]any{"ok": false, "code": "not_connected", "error": "先调 cdp_connect"}, nil
 		}
@@ -1469,41 +1775,33 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "cdp_scripts":
 		return s.scripts(ctx, args)
 	case "cdp.breakpoint":
-		tool := s.breakpoints
-		if tool == nil {
-			tool = newBreakpointTool()
-			s.breakpoints = tool
-		}
-		return tool.Call(ctx, s, args)
+		conn, ws := s.connAndWSForArgs(ctx, args)
+		return s.breakpointsFor(conn, ws).Call(ctx, s, args)
 	case "console.list":
 		return s.consoleList(ctx, args)
 	case "console.eval":
 		return s.consoleEval(ctx, args)
 	case "fetch":
-		if s.fetch == nil {
-			s.fetch = newFetchTool()
-		}
-		return s.fetch.Call(ctx, s, args)
+		conn, ws := s.connAndWSForArgs(ctx, args)
+		return s.fetchFor(conn, ws).Call(ctx, s, args)
 	case "network":
-		if s.network == nil {
-			s.network = newNetworkTool()
-		}
-		return s.network.Call(ctx, s, args)
+		conn, ws := s.connAndWSForArgs(ctx, args)
+		return s.networkFor(conn, ws).Call(ctx, s, args)
 	case "cloud_capture.install":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.CloudInstall(ctx)
+		return s.dynamicForArgs(ctx, args).CloudInstall(ctx)
 	case "cloud_capture.list":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.CloudList(ctx)
+		return s.dynamicForArgs(ctx, args).CloudList(ctx)
 	case "cloud_capture.replay":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.CloudReplay(ctx, args)
+		return s.dynamicForArgs(ctx, args).CloudReplay(ctx, args)
 	case "cloud_capture.delete":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
@@ -1516,7 +1814,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 				}
 			}
 		}
-		return s.Dynamic.CloudDelete(ctx, ids)
+		return s.dynamicForArgs(ctx, args).CloudDelete(ctx, ids)
 	case "userscript.add":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
@@ -1556,22 +1854,22 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.UserscriptReload(ctx)
+		return s.dynamicForArgs(ctx, args).UserscriptReload(ctx)
 	case "wxapi.capture":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.WxapiCapture(ctx, args)
+		return s.dynamicForArgs(ctx, args).WxapiCapture(ctx, args)
 	case "wxapi.list":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.WxapiList(ctx, str(args, "category"))
+		return s.dynamicForArgs(ctx, args).WxapiList(ctx, str(args, "category"))
 	case "wxapi.replay":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.WxapiReplay(ctx, args)
+		return s.dynamicForArgs(ctx, args).WxapiReplay(ctx, args)
 	case "wxapi.delete":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
@@ -1584,22 +1882,22 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 				}
 			}
 		}
-		return s.Dynamic.WxapiDelete(ctx, ids)
+		return s.dynamicForArgs(ctx, args).WxapiDelete(ctx, ids)
 	case "route.list":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.RouteList(ctx)
+		return s.dynamicForArgs(ctx, args).RouteList(ctx)
 	case "route.navigate":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.RouteNavigate(ctx, args)
+		return s.dynamicForArgs(ctx, args).RouteNavigate(ctx, args)
 	case "route.guard":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
 		}
-		return s.Dynamic.RouteGuard(ctx, args["enabled"] == true)
+		return s.dynamicForArgs(ctx, args).RouteGuard(ctx, args["enabled"] == true)
 	case "scan.rules":
 		if s.Dynamic == nil {
 			return nil, errors.New("动态分析未初始化")
@@ -1892,7 +2190,7 @@ func (s *Service) connect(ctx context.Context, base, substr string) (any, error)
 	return map[string]any{"ok": true, "target": target, "version": result["value"]}, nil
 }
 func (s *Service) scripts(ctx context.Context, args map[string]any) (any, error) {
-	conn := s.current()
+	conn := s.connForArgs(ctx, args)
 	if conn == nil {
 		return notConnected(), nil
 	}

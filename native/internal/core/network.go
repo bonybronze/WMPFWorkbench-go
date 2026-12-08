@@ -20,6 +20,8 @@ import (
 type NetworkTool struct {
 	mu             sync.Mutex
 	collectMu      sync.Mutex
+	boundConn      *cdp.Session
+	boundWS        string
 	connKey        string
 	cursor         string
 	started        bool
@@ -83,6 +85,25 @@ func keyOf(conn *cdp.Session) string {
 	return fmt.Sprintf("%p", conn)
 }
 
+func (n *NetworkTool) connOf(svc *Service) *cdp.Session {
+	if n != nil {
+		n.mu.Lock()
+		c := n.boundConn
+		n.mu.Unlock()
+		if c != nil {
+			return c
+		}
+	}
+	if svc == nil {
+		return nil
+	}
+	return svc.current()
+}
+
+func (n *NetworkTool) send(ctx context.Context, svc *Service, method string, params map[string]any) (map[string]any, error) {
+	return sendOnConn(ctx, n.connOf(svc), method, params)
+}
+
 func (n *NetworkTool) ensureEnabled(ctx context.Context, svc *Service) error {
 	n.mu.Lock()
 	enabled := n.enabled
@@ -90,7 +111,7 @@ func (n *NetworkTool) ensureEnabled(ctx context.Context, svc *Service) error {
 	if enabled {
 		return nil
 	}
-	if _, err := sendDebugger(ctx, svc, "Network.enable", nil); err != nil {
+	if _, err := n.send(ctx, svc, "Network.enable", nil); err != nil {
 		return err
 	}
 	n.mu.Lock()
@@ -100,7 +121,7 @@ func (n *NetworkTool) ensureEnabled(ctx context.Context, svc *Service) error {
 }
 
 func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := svc.current()
+	conn := n.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
 	}
@@ -109,7 +130,13 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 		return map[string]any{"ok": false, "error": "网络数据库未初始化"}, nil
 	}
 	n.resetFor(conn)
-	sess, appid := svc.activeLaunch()
+	n.mu.Lock()
+	ws := n.boundWS
+	n.mu.Unlock()
+	sess, appid := svc.launchForWS(ws)
+	if ws == "" {
+		sess, appid = svc.activeLaunch()
+	}
 	n.mu.Lock()
 	n.session, n.appid = sess, appid
 	n.mu.Unlock()
@@ -394,7 +421,7 @@ func (n *NetworkTool) get(ctx context.Context, svc *Service, store *netdb.Store,
 		return map[string]any{"ok": false, "error": "request_id 必填（从 list/search 获取）"}, nil
 	}
 	// Pull any new events first so a just-finished request is visible.
-	if conn := svc.current(); conn != nil {
+	if conn := n.connOf(svc); conn != nil {
 		curSession, _ := n.activeContext()
 		n.collect(ctx, conn, store, curSession)
 	}
@@ -488,7 +515,7 @@ func (n *NetworkTool) search(ctx context.Context, svc *Service, store *netdb.Sto
 	n.mu.Lock()
 	curSession, curAppID := n.session, n.appid
 	n.mu.Unlock()
-	if conn := svc.current(); conn != nil {
+	if conn := n.connOf(svc); conn != nil {
 		n.collect(ctx, conn, store, sessionOr(args, curSession))
 	}
 	store.Flush(2 * time.Second)
@@ -555,7 +582,7 @@ func (n *NetworkTool) bodyWorker(svc *Service, store *netdb.Store) {
 			return
 		case id = <-n.bodyCh:
 		}
-		if svc.current() == nil || svc.networkStore() == nil {
+		if n.connOf(svc) == nil || svc.networkStore() == nil {
 			continue
 		}
 		select {
@@ -596,7 +623,7 @@ func (n *NetworkTool) bodyWorker(svc *Service, store *netdb.Store) {
 
 // fetchResponseBodyRaw returns bytes and whether the runtime reported base64.
 func (n *NetworkTool) fetchResponseBodyRaw(ctx context.Context, svc *Service, id string) ([]byte, bool, error) {
-	result, err := sendDebugger(ctx, svc, "Network.getResponseBody", map[string]any{"requestId": id})
+	result, err := n.send(ctx, svc, "Network.getResponseBody", map[string]any{"requestId": id})
 	if err != nil {
 		return nil, false, err
 	}
@@ -627,7 +654,7 @@ func (n *NetworkTool) body(ctx context.Context, svc *Service, store *netdb.Store
 	if side != "request" && side != "response" {
 		return map[string]any{"ok": false, "error": "side 只能是 request 或 response"}, nil
 	}
-	if conn := svc.current(); conn != nil {
+	if conn := n.connOf(svc); conn != nil {
 		curSession, _ := n.activeContext()
 		n.collect(ctx, conn, store, curSession)
 	}
@@ -929,7 +956,7 @@ func (n *NetworkTool) ws(ctx context.Context, svc *Service, store *netdb.Store, 
 	if id == "" && url == "" {
 		return map[string]any{"ok": false, "error": "需要 request_id 或 url"}, nil
 	}
-	if conn := svc.current(); conn != nil {
+	if conn := n.connOf(svc); conn != nil {
 		curSession, _ := n.activeContext()
 		n.collect(ctx, conn, store, curSession)
 	}
@@ -978,7 +1005,7 @@ func isTextPayload(opcode int) bool {
 }
 
 func (n *NetworkTool) fetchResponseBody(ctx context.Context, svc *Service, id string) (string, error) {
-	result, err := sendDebugger(ctx, svc, "Network.getResponseBody", map[string]any{"requestId": id})
+	result, err := n.send(ctx, svc, "Network.getResponseBody", map[string]any{"requestId": id})
 	if err != nil {
 		return "", err
 	}
@@ -990,7 +1017,7 @@ func (n *NetworkTool) fetchResponseBody(ctx context.Context, svc *Service, id st
 }
 
 func (n *NetworkTool) fetchPostData(ctx context.Context, svc *Service, id string) (string, error) {
-	result, err := sendDebugger(ctx, svc, "Network.getRequestPostData", map[string]any{"requestId": id})
+	result, err := n.send(ctx, svc, "Network.getRequestPostData", map[string]any{"requestId": id})
 	if err != nil {
 		return "", err
 	}

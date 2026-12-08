@@ -17,14 +17,16 @@ import (
 // requests matching the configured patterns are paused and every paused request
 // is auto-continued after auto_continue_ms if the agent never decides on it.
 type FetchTool struct {
-	mu      sync.Mutex
-	pending map[string]*fetchRequest
-	order   []string
-	autoMS  int
-	running bool
-	stop    chan struct{}
-	cursor  string
-	started bool
+	mu        sync.Mutex
+	boundConn *cdp.Session
+	boundWS   string
+	pending   map[string]*fetchRequest
+	order     []string
+	autoMS    int
+	running   bool
+	stop      chan struct{}
+	cursor    string
+	started   bool
 }
 
 type fetchRequest struct {
@@ -65,8 +67,27 @@ func (f *FetchTool) Call(ctx context.Context, svc *Service, args map[string]any)
 	}
 }
 
+func (f *FetchTool) connOf(svc *Service) *cdp.Session {
+	if f != nil {
+		f.mu.Lock()
+		c := f.boundConn
+		f.mu.Unlock()
+		if c != nil {
+			return c
+		}
+	}
+	if svc == nil {
+		return nil
+	}
+	return svc.current()
+}
+
+func (f *FetchTool) send(ctx context.Context, svc *Service, method string, params map[string]any) (map[string]any, error) {
+	return sendOnConn(ctx, f.connOf(svc), method, params)
+}
+
 func (f *FetchTool) enable(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := svc.current()
+	conn := f.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接，先调用 cdp_connect"}, nil
 	}
@@ -97,7 +118,7 @@ func (f *FetchTool) enable(ctx context.Context, svc *Service, args map[string]an
 	if len(patterns) == 0 {
 		patterns = []any{map[string]any{"urlPattern": "*", "requestStage": "Request"}}
 	}
-	if _, err := sendDebugger(ctx, svc, "Fetch.enable", map[string]any{
+	if _, err := f.send(ctx, svc, "Fetch.enable", map[string]any{
 		"patterns": patterns, "handleAuthRequests": false,
 	}); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
@@ -281,7 +302,13 @@ func (f *FetchTool) markIntercepted(svc *Service, id string) {
 	if !ok {
 		return
 	}
-	session, appid := svc.activeLaunch()
+	f.mu.Lock()
+	ws := f.boundWS
+	f.mu.Unlock()
+	session, appid := svc.launchForWS(ws)
+	if ws == "" {
+		session, appid = svc.activeLaunch()
+	}
 	rec := &netdb.Record{RequestID: id, SessionID: session, AppID: appid,
 		URL: req.URL, Method: req.Method, StartedMS: req.PausedAt.UnixMilli(), Intercepted: true}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -304,7 +331,7 @@ func (f *FetchTool) continueRequest(ctx context.Context, svc *Service, args map[
 	if postData := str(args, "post_data"); postData != "" {
 		params["postData"] = base64.StdEncoding.EncodeToString([]byte(postData))
 	}
-	if _, err := sendDebugger(ctx, svc, "Fetch.continueRequest", params); err != nil {
+	if _, err := f.send(ctx, svc, "Fetch.continueRequest", params); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	f.markIntercepted(svc, id)
@@ -321,7 +348,7 @@ func (f *FetchTool) failRequest(ctx context.Context, svc *Service, args map[stri
 	if reason == "" {
 		reason = "Failed"
 	}
-	if _, err := sendDebugger(ctx, svc, "Fetch.failRequest",
+	if _, err := f.send(ctx, svc, "Fetch.failRequest",
 		map[string]any{"requestId": id, "errorReason": reason}); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
@@ -352,7 +379,7 @@ func (f *FetchTool) fulfillRequest(ctx context.Context, svc *Service, args map[s
 	}
 	params := map[string]any{"requestId": id, "responseCode": code,
 		"responseHeaders": headers, "body": body}
-	if _, err := sendDebugger(ctx, svc, "Fetch.fulfillRequest", params); err != nil {
+	if _, err := f.send(ctx, svc, "Fetch.fulfillRequest", params); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	f.markIntercepted(svc, id)
@@ -384,12 +411,12 @@ func (f *FetchTool) disable(ctx context.Context, svc *Service) (any, error) {
 	}
 	f.mu.Unlock()
 	for _, id := range ids {
-		if _, err := sendDebugger(ctx, svc, "Fetch.continueRequest",
+		if _, err := f.send(ctx, svc, "Fetch.continueRequest",
 			map[string]any{"requestId": id}); err == nil {
 			f.drop(id)
 		}
 	}
-	_, disableErr := sendDebugger(ctx, svc, "Fetch.disable", nil)
+	_, disableErr := f.send(ctx, svc, "Fetch.disable", nil)
 	// Always stop the local pump even if the CDP connection is already gone so
 	// an orphaned goroutine cannot keep spinning.
 	f.mu.Lock()

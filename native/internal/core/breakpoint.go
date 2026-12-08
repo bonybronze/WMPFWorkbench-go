@@ -23,6 +23,7 @@ import (
 // one connection and breakpoints belong to the connection that created them.
 type BreakpointTool struct {
 	mu          sync.Mutex
+	boundConn   *cdp.Session
 	connKey     string
 	cursor      string
 	paused      bool
@@ -133,10 +134,28 @@ func (t *BreakpointTool) Call(ctx context.Context, svc *Service, args map[string
 	}
 }
 
-// sendDebugger sends a CDP command through the active session and returns the
+func (t *BreakpointTool) connOf(svc *Service) *cdp.Session {
+	if t != nil {
+		t.mu.Lock()
+		c := t.boundConn
+		t.mu.Unlock()
+		if c != nil {
+			return c
+		}
+	}
+	if svc == nil {
+		return nil
+	}
+	return svc.current()
+}
+
+func (t *BreakpointTool) send(ctx context.Context, svc *Service, method string, params map[string]any) (map[string]any, error) {
+	return sendOnConn(ctx, t.connOf(svc), method, params)
+}
+
+// sendOnConn sends a CDP command on a specific *cdp.Session and returns the
 // command's `result` object. Session.Send already unwraps the envelope.
-func sendDebugger(ctx context.Context, svc *Service, method string, params map[string]any) (map[string]any, error) {
-	conn := svc.current()
+func sendOnConn(ctx context.Context, conn *cdp.Session, method string, params map[string]any) (map[string]any, error) {
 	if conn == nil {
 		return nil, errors.New("CDP 未连接，先调用 cdp_connect")
 	}
@@ -157,6 +176,12 @@ func sendDebugger(ctx context.Context, svc *Service, method string, params map[s
 		}
 	}
 	return result, nil
+}
+
+// sendDebugger sends a CDP command through the active session and returns the
+// command's `result` object. Session.Send already unwraps the envelope.
+func sendDebugger(ctx context.Context, svc *Service, method string, params map[string]any) (map[string]any, error) {
+	return sendOnConn(ctx, svc.current(), method, params)
 }
 
 // urlPattern builds a regex matching "<name>.js" literally. A trailing ".js"
@@ -181,13 +206,13 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	if line < 0 || column < 0 {
 		return map[string]any{"ok": false, "error": "line/column 必须 ≥ 0"}, nil
 	}
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接，先调用 cdp_connect"}, nil
 	}
 	// Reset stale per-connection state before touching this connection.
 	t.state(conn)
-	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
+	if _, err := t.send(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	// Capture the cursor BEFORE running any source: a pause that happens during
@@ -203,7 +228,7 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	if condition := strings.TrimSpace(str(args, "condition")); condition != "" {
 		params["condition"] = condition
 	}
-	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpointByUrl", params)
+	result, err := t.send(ctx, svc, "Debugger.setBreakpointByUrl", params)
 	if err != nil {
 		return map[string]any{"ok": false, "error": friendlyBreakpointError(err, column)}, nil
 	}
@@ -252,12 +277,12 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 	if line < 0 || column < 0 {
 		return map[string]any{"ok": false, "error": "line/column 必须 ≥ 0"}, nil
 	}
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接，先调用 cdp_connect"}, nil
 	}
 	t.state(conn)
-	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
+	if _, err := t.send(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	// Record the cursor so a pause produced by the target script is readable.
@@ -270,7 +295,7 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 	if condition := strings.TrimSpace(str(args, "condition")); condition != "" {
 		params["condition"] = condition
 	}
-	result, err := sendDebugger(ctx, svc, "Debugger.setBreakpoint", params)
+	result, err := t.send(ctx, svc, "Debugger.setBreakpoint", params)
 	if err != nil {
 		return map[string]any{"ok": false, "error": friendlyBreakpointError(err, column)}, nil
 	}
@@ -290,7 +315,7 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 // hit returns the current pause. If the runtime is already paused it returns
 // the existing frames instead of waiting for an event that will never come.
 func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
 	}
@@ -300,7 +325,7 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 			"reason": "still_paused", "call_frames": frames, "hit_by_breakpoint": false,
 			"hint": "运行时仍处于暂停状态；用 action=step 步进或 action=resume 恢复"}, nil
 	}
-	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
+	if _, err := t.send(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	if cursor == "" {
@@ -423,7 +448,7 @@ func (t *BreakpointTool) captureSnapshot(ctx context.Context, svc *Service, fram
 			if objectID == "" {
 				continue
 			}
-			result, err := sendDebugger(ctx, svc, "Runtime.getProperties", map[string]any{
+			result, err := t.send(ctx, svc, "Runtime.getProperties", map[string]any{
 				"objectId": objectID, "ownProperties": true,
 			})
 			if err != nil {
@@ -508,7 +533,7 @@ func (t *BreakpointTool) listSnapshots() map[string]any {
 }
 
 func (t *BreakpointTool) step(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
 	}
@@ -532,7 +557,7 @@ func (t *BreakpointTool) step(ctx context.Context, svc *Service, args map[string
 	default:
 		return map[string]any{"ok": false, "error": "direction 只能是 over/into/out"}, nil
 	}
-	if _, err := sendDebugger(ctx, svc, method, nil); err != nil {
+	if _, err := t.send(ctx, svc, method, nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	page, err := conn.Buffer.Read(ctx, readOpts(map[string]any{
@@ -570,7 +595,7 @@ func (t *BreakpointTool) step(ctx context.Context, svc *Service, args map[string
 }
 
 func (t *BreakpointTool) inspect(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
 	}
@@ -595,7 +620,7 @@ func (t *BreakpointTool) inspect(ctx context.Context, svc *Service, args map[str
 	if objectID == "" {
 		return map[string]any{"ok": false, "error": "object_id 必填（从 hit 的 call_frames.scopes 获取）"}, nil
 	}
-	props, err := sendDebugger(ctx, svc, "Runtime.getProperties", map[string]any{
+	props, err := t.send(ctx, svc, "Runtime.getProperties", map[string]any{
 		"objectId": objectID, "ownProperties": true,
 	})
 	if err != nil {
@@ -651,12 +676,12 @@ func pickScope(frame map[string]any) string {
 }
 
 func (t *BreakpointTool) resume(ctx context.Context, svc *Service) (any, error) {
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
 	}
 	_, was, _ := t.state(conn)
-	_, err := sendDebugger(ctx, svc, "Debugger.resume", nil)
+	_, err := t.send(ctx, svc, "Debugger.resume", nil)
 	if err != nil {
 		if strings.Contains(err.Error(), "while paused") {
 			t.clearPause(conn)
@@ -681,10 +706,10 @@ func (t *BreakpointTool) pauseOnExceptions(ctx context.Context, svc *Service, ar
 	default:
 		return map[string]any{"ok": false, "error": "state 只能是 none/caught/uncaught/all"}, nil
 	}
-	if _, err := sendDebugger(ctx, svc, "Debugger.enable", nil); err != nil {
+	if _, err := t.send(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	if _, err := sendDebugger(ctx, svc, "Debugger.setPauseOnExceptions", map[string]any{"state": state}); err != nil {
+	if _, err := t.send(ctx, svc, "Debugger.setPauseOnExceptions", map[string]any{"state": state}); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	return map[string]any{"ok": true, "state": state,
@@ -696,7 +721,7 @@ func (t *BreakpointTool) pauseOnExceptions(ctx context.Context, svc *Service, ar
 // and functions are all reachable, and object results carry an objectId for
 // further property expansion.
 func (t *BreakpointTool) evaluate(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
 	}
@@ -720,7 +745,7 @@ func (t *BreakpointTool) evaluate(ctx context.Context, svc *Service, args map[st
 	if expression == "" {
 		return map[string]any{"ok": false, "error": "expression 必填"}, nil
 	}
-	result, err := sendDebugger(ctx, svc, "Debugger.evaluateOnCallFrame", map[string]any{
+	result, err := t.send(ctx, svc, "Debugger.evaluateOnCallFrame", map[string]any{
 		"callFrameId": callFrameID, "expression": expression,
 		"returnByValue": true, "generatePreview": true,
 	})
@@ -742,7 +767,7 @@ func (t *BreakpointTool) evaluate(ctx context.Context, svc *Service, args map[st
 // position in the frame's scope chain (0-based), matching the scopes returned
 // by hit.
 func (t *BreakpointTool) setVariable(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn == nil {
 		return map[string]any{"ok": false, "error": "CDP 未连接"}, nil
 	}
@@ -772,7 +797,7 @@ func (t *BreakpointTool) setVariable(ctx context.Context, svc *Service, args map
 	}
 	rawValue := str(args, "value")
 	callArg := map[string]any{"value": decodeLiteral(rawValue)}
-	result, err := sendDebugger(ctx, svc, "Debugger.setVariableValue", map[string]any{
+	result, err := t.send(ctx, svc, "Debugger.setVariableValue", map[string]any{
 		"scopeNumber": scopeIndex, "variableName": variable,
 		"newValue": callArg, "callFrameId": callFrameID,
 	})
@@ -836,7 +861,7 @@ func (t *BreakpointTool) remove(ctx context.Context, svc *Service, args map[stri
 	if id == "" {
 		return map[string]any{"ok": false, "error": "breakpoint_id 必填（从 set_* 或 list 获取）"}, nil
 	}
-	if _, err := sendDebugger(ctx, svc, "Debugger.removeBreakpoint", map[string]any{"breakpointId": id}); err != nil {
+	if _, err := t.send(ctx, svc, "Debugger.removeBreakpoint", map[string]any{"breakpointId": id}); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
 	t.mu.Lock()
@@ -846,7 +871,7 @@ func (t *BreakpointTool) remove(ctx context.Context, svc *Service, args map[stri
 }
 
 func (t *BreakpointTool) list(svc *Service) map[string]any {
-	conn := svc.current()
+	conn := t.connOf(svc)
 	if conn != nil {
 		t.state(conn) // reset state if the connection changed
 	}
