@@ -138,7 +138,7 @@ func TestNewestSetupContextOwnsCDPCommandsAndResponses(t *testing.T) {
 		if err = ws.WriteMessage(websocket.BinaryMessage, raw); err != nil {
 			t.Fatal(err)
 		}
-		for range 4 {
+		for range 5 {
 			_, raw, err = ws.ReadMessage()
 			if err != nil {
 				t.Fatal(err)
@@ -232,7 +232,7 @@ func TestStaleTargetEventsAreDropped(t *testing.T) {
 		if err := ws.WriteMessage(websocket.BinaryMessage, frame); err != nil {
 			t.Fatal(err)
 		}
-		for range 4 {
+		for range 5 {
 			if _, _, err := ws.ReadMessage(); err != nil {
 				t.Fatal(err)
 			}

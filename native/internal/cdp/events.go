@@ -81,6 +81,7 @@ type Buffer struct {
 	bytes, maxEvents, maxBytes, dropped, truncated int
 	scripts                                        []scriptRecord
 	scriptBytes, scriptDropped                     int
+	contexts                                       map[int]ExecutionContext
 	closed                                         bool
 	changed                                        chan struct{}
 }
@@ -145,6 +146,7 @@ func (b *Buffer) Append(message map[string]any) {
 	if b.closed {
 		return
 	}
+	b.trackContextLocked(method, message)
 	if method == "Debugger.scriptParsed" {
 		p, _ := message["params"].(map[string]any)
 		if inner, ok := p["script"].(map[string]any); ok {

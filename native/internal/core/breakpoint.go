@@ -31,6 +31,8 @@ type BreakpointTool struct {
 	breakpoints map[string]map[string]any // breakpointId -> info
 	snapshots   map[string]*bpSnapshot    // snapshotId -> captured pause state
 	snapOrder   []string
+	pauseTimer  *time.Timer
+	autoResumed bool
 }
 
 // bpSnapshot keeps a paused stack and its variables so they stay readable after
@@ -78,13 +80,42 @@ func (t *BreakpointTool) saveCursor(conn *cdp.Session, cursor string) {
 	}
 }
 
+const defaultPauseWatchdog = 60 * time.Second
+
+func (t *BreakpointTool) stopPauseTimerLocked() {
+	if t.pauseTimer != nil {
+		t.pauseTimer.Stop()
+		t.pauseTimer = nil
+	}
+}
+
 func (t *BreakpointTool) savePause(conn *cdp.Session, cursor string, frames []any) {
 	t.state(conn)
 	t.mu.Lock()
 	t.cursor = cursor
 	if len(frames) > 0 {
 		t.paused = true
+		t.autoResumed = false
 		t.lastFrames = frames
+		t.stopPauseTimerLocked()
+		c := conn
+		t.pauseTimer = time.AfterFunc(defaultPauseWatchdog, func() {
+			t.mu.Lock()
+			if !t.paused || t.boundConn != c && t.connKey != fmt.Sprintf("%p", c) {
+				t.mu.Unlock()
+				return
+			}
+			t.paused = false
+			t.lastFrames = nil
+			t.autoResumed = true
+			t.pauseTimer = nil
+			t.mu.Unlock()
+			if c != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_, _ = sendOnConn(ctx, c, "Debugger.resume", nil)
+				cancel()
+			}
+		})
 	}
 	t.mu.Unlock()
 }
@@ -92,6 +123,7 @@ func (t *BreakpointTool) savePause(conn *cdp.Session, cursor string, frames []an
 func (t *BreakpointTool) clearPause(conn *cdp.Session) {
 	t.state(conn)
 	t.mu.Lock()
+	t.stopPauseTimerLocked()
 	t.paused = false
 	t.lastFrames = nil
 	t.mu.Unlock()
@@ -215,6 +247,7 @@ func (t *BreakpointTool) setName(ctx context.Context, svc *Service, args map[str
 	if _, err := t.send(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
+	_, _ = t.send(ctx, svc, "Debugger.setSkipAllPauses", map[string]any{"skip": false})
 	// Capture the cursor BEFORE running any source: a pause that happens during
 	// execution must still be visible to a later hit().
 	cursor := ""
@@ -285,6 +318,7 @@ func (t *BreakpointTool) setScript(ctx context.Context, svc *Service, args map[s
 	if _, err := t.send(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
+	_, _ = t.send(ctx, svc, "Debugger.setSkipAllPauses", map[string]any{"skip": false})
 	// Record the cursor so a pause produced by the target script is readable.
 	if page, err := conn.Buffer.Read(ctx, cdp.ReadOptions{Limit: 1, Since: "now"}); err == nil {
 		t.saveCursor(conn, page.NextCursor)
@@ -328,6 +362,7 @@ func (t *BreakpointTool) hit(ctx context.Context, svc *Service, args map[string]
 	if _, err := t.send(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
+	_, _ = t.send(ctx, svc, "Debugger.setSkipAllPauses", map[string]any{"skip": false})
 	if cursor == "" {
 		page, err := conn.Buffer.Read(ctx, readOpts(args, 0))
 		if err != nil {
@@ -709,6 +744,7 @@ func (t *BreakpointTool) pauseOnExceptions(ctx context.Context, svc *Service, ar
 	if _, err := t.send(ctx, svc, "Debugger.enable", nil); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
+	_, _ = t.send(ctx, svc, "Debugger.setSkipAllPauses", map[string]any{"skip": false})
 	if _, err := t.send(ctx, svc, "Debugger.setPauseOnExceptions", map[string]any{"state": state}); err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}

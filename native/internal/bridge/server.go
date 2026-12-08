@@ -320,6 +320,10 @@ func (b *Server) acceptTarget(w http.ResponseWriter, r *http.Request) {
 				b.log("bridge.setup_command", map[string]any{"method": method, "id": id})
 				p.send(websocket.BinaryMessage, encoded)
 			}
+			// Default to skipping inline `debugger;` anti-debug traps while
+			// keeping Debugger.scriptParsed events active; BreakpointTool flips
+			// skip=false whenever an explicit breakpoint is installed.
+			b.sendInternalCommand(p, "Debugger.setSkipAllPauses", map[string]any{"skip": true})
 			if len(resumeParams) > 0 {
 				b.sendInternalCommand(p, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
 				b.sendInternalCommand(p, "Page.startScreencast", resumeParams)

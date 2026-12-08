@@ -52,6 +52,7 @@ type sharedHost struct {
 	cleanupState string
 	cleanupDone  chan struct{}
 	cleanupOnce  sync.Once
+	screenshotSem chan struct{}
 
 	started        bool
 	login          bool
@@ -305,6 +306,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 			done:             make(chan struct{}),
 			loginReady:       make(chan struct{}),
 			cleanupDone:      make(chan struct{}),
+			screenshotSem:    make(chan struct{}, 1),
 			portRoutes:       map[string]int{},
 			windowPolicy:     map[string]string{},
 			applets:          map[string]*session{},
@@ -1141,6 +1143,28 @@ func (m *Manager) hostEvent(h *sharedHost, event string, payload map[string]any)
 					m.notifyReadyLocked(s)
 				}
 			}
+		case "window.bind":
+			id, _ := payload["appid"].(string)
+			hwndDec := uint64(0)
+			switch v := payload["hwnd_dec"].(type) {
+			case float64:
+				if v > 0 {
+					hwndDec = uint64(v)
+				}
+			case int64:
+				if v > 0 {
+					hwndDec = uint64(v)
+				}
+			case int:
+				if v > 0 {
+					hwndDec = uint64(v)
+				}
+			}
+			if hwndDec > 0 {
+				if s := m.resolveHostAppletLocked(h, id); s != nil {
+					s.hwnd = hwndDec
+				}
+			}
 		case "devtools.Start", "devtools.SetupContext", "runtime.Construct", "runtime.ReusePreload":
 			id, _ := payload["appid"].(string)
 			if id == "" {
@@ -1192,6 +1216,43 @@ func (m *Manager) IsSharedHostSession(sessionID string) bool {
 	defer m.mu.Unlock()
 	s := m.rows[sessionID]
 	return s != nil && s.host != nil
+}
+
+// SessionHWND returns the native Win32 HWND bound to sessionID via flue.dll
+// window.bind, or 0 if not yet bound.
+func (m *Manager) SessionHWND(sessionID string) uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.rows[sessionID]
+	if s == nil {
+		return 0
+	}
+	return s.hwnd
+}
+
+// AcquireScreenshot serializes screenshot capture per shared host so concurrent
+// agents do not spike GPU/memory usage inside a single WeChatAppEx browser.
+func (m *Manager) AcquireScreenshot(ctx context.Context, sessionID string) (func(), error) {
+	m.mu.Lock()
+	s := m.rows[sessionID]
+	var sem chan struct{}
+	if s != nil && s.host != nil {
+		if s.host.screenshotSem == nil {
+			s.host.screenshotSem = make(chan struct{}, 1)
+		}
+		sem = s.host.screenshotSem
+	}
+	m.mu.Unlock()
+	if sem == nil {
+		return func() {}, nil
+	}
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-sem }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // HostControlID returns the worker session_id used for Frida control files

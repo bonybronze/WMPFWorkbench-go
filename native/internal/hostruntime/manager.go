@@ -118,6 +118,7 @@ type session struct {
 	resetTimes                                     []time.Time
 	workerPID, hostPID, initialHostPID             int
 	hostRebindSeen                                 bool
+	hwnd                                           uint64
 	recentEvents                                   []string
 	host                                           *sharedHost
 	accountKey                                     string
@@ -248,11 +249,23 @@ func (m *Manager) public(s *session) map[string]any {
 		active = s.appid
 	}
 	row := map[string]any{"session_id": s.id, "appid": s.appid, "active_appid": active, "jumped": active != "" && active != s.appid, "preload_slot": s.preloadSlot, "host_connected": s.hostConnected, "login_ok": s.loginOK, "app_start_seen": s.appStartSeen, "setup_seen": s.setupSeen, "cdp_ok": s.cdpOK, "ready_failure": s.readyFailReason, "state": state, "created_at": float64(s.created.UnixMilli()) / 1000, "seconds": s.seconds, "time_limit_enabled": s.seconds > 0, "hide_window": s.hide, "error": s.message, "login_confirmed": s.login, "launch_confirmed": s.launched, "debug_connected": s.debug && s.state == "running", "worker_started": s.started, "cleanup_verified": s.cleanup, "cleanup_state": cleanupState, "cdp_websocket": ws, "target_port": s.targetPort, "cdp_port": s.cdpPort, "profile_slot": s.profileSlot}
+	if s.hwnd > 0 {
+		row["window_hwnd"] = s.hwnd
+	}
 	if s.host != nil {
 		row["shared_host"] = true
 		row["host_id"] = s.host.id
 		if s.accountKey != "" {
 			row["account_key"] = s.accountKey
+		}
+		activeCount := 0
+		for _, peer := range s.host.applets {
+			if !terminal(peer) {
+				activeCount++
+			}
+		}
+		if activeCount > 5 {
+			row["concurrent_warning"] = fmt.Sprintf("同一共享宿主当前已并发运行 %d 个小程序，建议控制在 5 个以内以降低浏览器进程内存压力", activeCount)
 		}
 	}
 	return row
