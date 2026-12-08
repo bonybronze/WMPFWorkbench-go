@@ -1,20 +1,46 @@
 'use strict';
 // Experiment: start the native devtools server AFTER a preload becomes real.
 // No version/scene/login/main-frame edits; no process-wide once guard.
-function applyTargetUrl(runtime) {
-    if (typeof launchConfig !== 'object' || !launchConfig) return '';
-    const port = Number(launchConfig.targetPort || 0);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return '';
+function resolveTargetPort(appid) {
+    if (typeof launchConfig !== 'object' || !launchConfig) return 0;
+    const routesFile = launchConfig.portRoutesFile ? String(launchConfig.portRoutesFile).trim() : '';
+    if (routesFile && appid && typeof File === 'function') {
+        let f = null;
+        try {
+            f = new File(routesFile, 'r');
+            if (typeof f.readText === 'function') {
+                const raw = String(f.readText() || '').trim();
+                if (raw) {
+                    const routes = JSON.parse(raw);
+                    if (routes && typeof routes === 'object') {
+                        const mapped = Number(routes[appid] || 0);
+                        if (Number.isInteger(mapped) && mapped >= 1 && mapped <= 65535) {
+                            return mapped;
+                        }
+                    }
+                }
+            }
+        } catch (_) {
+        } finally {
+            if (f) { try { f.close(); } catch (_) {} }
+        }
+    }
+    const fallback = Number(launchConfig.targetPort || 0);
+    return (Number.isInteger(fallback) && fallback >= 1 && fallback <= 65535) ? fallback : 0;
+}
+function applyTargetUrl(runtime, appid) {
+    const port = resolveTargetPort(appid);
+    if (!port) return {port: 0, url: ''};
     if (!runtime || typeof runtime.add !== 'function' ||
-        (typeof runtime.isNull === 'function' && runtime.isNull())) return '';
+        (typeof runtime.isNull === 'function' && runtime.isNull())) return {port: 0, url: ''};
     // Use explicit IPv4 loopback (even for port 9421) so flue.dll always dials
     // the exact 127.0.0.1:<port> listener owned by bridge.Server instead of
     // resolving "localhost" to IPv6 ::1 on Windows. Max length is 20 bytes
     // ("ws://127.0.0.1:65535"), which fits in libc++ 24-byte inline SSO (<=22).
     const url = 'ws://127.0.0.1:' + port;
     if (url.length > 22) {
-        emit('debug.set_target_url_skipped', {reason: 'url_too_long', port: port, url: url, runtime: runtime.toString()});
-        return '';
+        emit('debug.set_target_url_skipped', {reason: 'url_too_long', port: port, url: url, appid: appid || '', runtime: runtime.toString()});
+        return {port: port, url: ''};
     }
     // flue.dll 5.10.7300.414 devtools.Start (0x2bac420) copies the std::string
     // at runtime+0x258 (libc++ 24-byte SSO) and only falls back to
@@ -22,13 +48,13 @@ function applyTargetUrl(runtime) {
     const str = runtime.add(0x258);
     const mark = str.add(23).readS8();
     if (mark < 0) {
-        emit('debug.set_target_url_skipped', {reason: 'heap_sso', port: port, mark: mark, runtime: runtime.toString()});
-        return '';
+        emit('debug.set_target_url_skipped', {reason: 'heap_sso', port: port, mark: mark, appid: appid || '', runtime: runtime.toString()});
+        return {port: port, url: ''};
     }
     str.writeUtf8String(url);
     str.add(23).writeS8(url.length);
-    emit('debug.set_target_url', {port: port, url: url, runtime: runtime.toString()});
-    return url;
+    emit('debug.set_target_url', {port: port, url: url, appid: appid || '', runtime: runtime.toString()});
+    return {port: port, url: url};
 }
 Process.attachModuleObserver({onAdded(m) {
     if (m.name.toLowerCase() !== 'flue.dll') return;
@@ -43,7 +69,7 @@ Process.attachModuleObserver({onAdded(m) {
                 const runtime = server.add(8).readPointer();
                 const info = runtimeInfo(runtime);
                 if (info.preload === 0 && info.version && /^wx[0-9a-f]{16}$/.test(info.appid)) {
-                    const targetUrl = applyTargetUrl(runtime);
+                    const routed = applyTargetUrl(runtime, info.appid);
                     const oldMode = server.add(41).readU8();
                     server.add(41).writeU8(1);
                     this.enabledReal = true;
@@ -52,8 +78,8 @@ Process.attachModuleObserver({onAdded(m) {
                     emit('debug.enable_real', Object.assign(info, {
                         server: server.toString(),
                         old_mode: oldMode,
-                        target_port: (typeof launchConfig === 'object' && launchConfig) ? Number(launchConfig.targetPort || 0) : 0,
-                        target_url: targetUrl,
+                        target_port: routed.port,
+                        target_url: routed.url,
                     }));
                 }
             } catch(e) { emit('debug.activate_error', {error:String(e)}); }
@@ -87,12 +113,13 @@ Process.attachModuleObserver({onAdded(m) {
                 const server = r.add(1480).readPointer();
                 if (contents.isNull() || server.isNull() || !server.add(8).readPointer().equals(r))
                     throw new Error('Runtime/server identity mismatch');
-                applyTargetUrl(r);
+                const routed = applyTargetUrl(r, info.appid);
                 const oldMode = server.add(41).readU8();
                 server.add(41).writeU8(1);
                 started.add(r.toString());
                 emit('debug.activate_reused', Object.assign(info, {server:server.toString(),
-                    container:container.toString(), contents:contents.toString(), old_mode:oldMode}));
+                    container:container.toString(), contents:contents.toString(), old_mode:oldMode,
+                    target_port: routed.port, target_url: routed.url}));
                 start(server, contents);
                 emit('debug.activate_reused.return', {runtime:r.toString(),
                     client:server.add(16).readPointer().toString(), agent:server.add(32).readPointer().toString()});

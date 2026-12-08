@@ -235,3 +235,70 @@ test('emits diagnostic event when runtime+0x258 is heap-allocated SSO', () => {
     assert.equal(memory.has(`runtime+${0x258}:utf8`), false);
     assert.equal(events.some(e => e.name === 'debug.set_target_url_skipped' && e.payload.reason === 'heap_sso'), true);
 });
+
+test('routes different appids to distinct target ports via launchConfig.portRoutesFile', () => {
+    const memory = new Map();
+    const callbacks = new Map();
+    const events = [];
+    let currentInfo = null;
+    function pointer(id, offset = 0) {
+        return {
+            id,
+            offset,
+            add(n) { return pointer(id, offset + n); },
+            readPointer() { return memory.get(`${id}+${offset}`) || pointer('null'); },
+            readU8() { return memory.get(`${id}+${offset}`) || 0; },
+            readS8() { return memory.get(`${id}+${offset}`) || 0; },
+            writeU8(value) { memory.set(`${id}+${offset}`, value); },
+            writeS8(value) { memory.set(`${id}+${offset}`, value); },
+            writeUtf8String(value) { memory.set(`${id}+${offset}:utf8`, value); },
+            isNull() { return false; },
+            equals(other) { return other?.id === id && other?.offset === offset; },
+            toString() { return `${id}+${offset}`; },
+        };
+    }
+    const routesContent = JSON.stringify({
+        wxaaaaaaaaaaaaaaaa: 9421,
+        wxbbbbbbbbbbbbbbbb: 9422,
+    });
+    let closedCount = 0;
+    function FakeFile(p, mode) {
+        assert.equal(p, 'C:\\temp\\port-routes.json');
+        assert.equal(mode, 'r');
+        this.readText = () => routesContent;
+        this.close = () => { closedCount++; };
+    }
+    const rtA = pointer('rtA'), srvA = pointer('srvA');
+    const rtB = pointer('rtB'), srvB = pointer('srvB');
+    const rtFallback = pointer('rtF'), srvF = pointer('srvF');
+    memory.set('srvA+8', rtA); memory.set('srvA+41', 0); memory.set(`rtA+${0x258 + 23}`, 0);
+    memory.set('srvB+8', rtB); memory.set('srvB+41', 0); memory.set(`rtB+${0x258 + 23}`, 0);
+    memory.set('srvF+8', rtFallback); memory.set('srvF+41', 0); memory.set(`rtF+${0x258 + 23}`, 0);
+
+    const module = { name: 'flue.dll', base: pointer('base') };
+    const context = {
+        launchConfig: { appid: 'wxaaaaaaaaaaaaaaaa', targetPort: 9429, portRoutesFile: 'C:\\temp\\port-routes.json' },
+        File: FakeFile,
+        JSON,
+        runtimeInfo: () => currentInfo,
+        Process: { attachModuleObserver: observer => observer.onAdded(module) },
+        NativeFunction: function() { return () => {}; },
+        Interceptor: { attach(address, value) { callbacks.set(address.offset, value); } },
+        emit(name, payload) { events.push({ name, payload }); },
+        Set, Object, Error, Number, String,
+    };
+    vm.runInNewContext(script, context, { filename: scriptPath });
+    const hook = callbacks.get(0x2bac420);
+
+    currentInfo = { appid: 'wxaaaaaaaaaaaaaaaa', version: 413, preload: 0 };
+    hook.onEnter.call({}, [srvA]);
+    currentInfo = { appid: 'wxbbbbbbbbbbbbbbbb', version: 413, preload: 0 };
+    hook.onEnter.call({}, [srvB]);
+    currentInfo = { appid: 'wxcccccccccccccccc', version: 413, preload: 0 };
+    hook.onEnter.call({}, [srvF]);
+
+    assert.equal(memory.get(`rtA+${0x258}:utf8`), 'ws://127.0.0.1:9421');
+    assert.equal(memory.get(`rtB+${0x258}:utf8`), 'ws://127.0.0.1:9422');
+    assert.equal(memory.get(`rtF+${0x258}:utf8`), 'ws://127.0.0.1:9429');
+    assert.equal(closedCount, 3);
+});

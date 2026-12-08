@@ -22,12 +22,16 @@ if (Test-Path -LiteralPath $phonePath) { $phone=[IO.File]::ReadAllText($phonePat
 $platformPath="$root/tools/native_platform_hook.js"
 $platform=''
 if (Test-Path -LiteralPath $platformPath) { $platform=[IO.File]::ReadAllText($platformPath) }
+$windowPath="$root/tools/native_window_hook.js"
+$window=''
+if (Test-Path -LiteralPath $windowPath) { $window=[IO.File]::ReadAllText($windowPath) }
 $header='static const char* observationSource=R"WMPFAGENT('+ $observe +')WMPFAGENT";' + "`n" + 'static const char* debugSource=R"WMPFAGENT('+ $debug +')WMPFAGENT";'
 if ($hook) { $header += "`n" + '#define NATIVE_APPID_HOOK_SOURCE R"WMPFAGENT(' + $hook + ')WMPFAGENT"' }
 if ($scan) { $header += "`n" + '#define NATIVE_XREF_SCAN_SOURCE R"WMPFAGENT(' + $scan + ')WMPFAGENT"' }
 if ($filter) { $header += "`n" + '#define NATIVE_DEVTOOLS_FILTER_SOURCE R"WMPFAGENT(' + $filter + ')WMPFAGENT"' }
 if ($phone) { $header += "`n" + '#define NATIVE_PHONE_HOOK_SOURCE R"WMPFAGENT(' + $phone + ')WMPFAGENT"' }
 if ($platform) { $header += "`n" + '#define NATIVE_PLATFORM_HOOK_SOURCE R"WMPFAGENT(' + $platform + ')WMPFAGENT"' }
+if ($window) { $header += "`n" + '#define NATIVE_WINDOW_HOOK_SOURCE R"WMPFAGENT(' + $window + ')WMPFAGENT"' }
 [IO.File]::WriteAllText("$build/agents.h",$header,[Text.UTF8Encoding]::new($false))
 $vs=& "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) {throw 'MSVC x64 tools missing'}
