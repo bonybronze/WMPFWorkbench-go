@@ -5,11 +5,14 @@
 #include "utf8_path.h"
 #include "window_lifecycle.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cerrno>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <filesystem>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -30,6 +33,9 @@ static std::int64_t g_obsSec = 0; // WMPF_OBS=<秒>，0/省略表示不限时
 static bool g_obsKeep = false;    // WMPF_OBS_KEEP=1：跑满 obs，不因 renderer 提前退出
 static const char* kAppId = "wx141bfb9b73c970a9";
 static std::string g_appId;
+static std::string g_cmdDir;
+static std::string g_activeLaunchAppid;
+static std::deque<std::string> g_launchedAppIds;
 static HANDLE g_loginReady = nullptr;
 
 static std::int64_t ObservationSeconds(const char* value) {
@@ -448,7 +454,8 @@ static long long OnAppletEvent(void* a0, void* a1, void* a2, void* a3,
             pmsg = msg;
         } __except (EXCEPTION_EXECUTE_HANDLER) { pmsg = "(bad ptr)"; }
     }
-    printf("[applet_ev] code=%d msg=%s\n", (int)(intptr_t)a1, pmsg);
+    printf("[applet_ev] code=%d appid=%s msg=%s\n", (int)(intptr_t)a1,
+           g_activeLaunchAppid.empty() ? kAppId : g_activeLaunchAppid.c_str(), pmsg);
     // 抓 101 的生成栈，定位 host DLL 内决定 resultCode 的位置
     {
         void* frames[12];
@@ -547,6 +554,78 @@ static std::string ReadText(const std::string& name) {
 
 static std::string ReadBinary(const std::string& name) {
     return ReadBinaryUtf8Path(ResolveHostPath(name));
+}
+
+static std::vector<std::string> SplitLines(const std::string& raw) {
+    std::vector<std::string> out;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        size_t end = raw.find('\n', start);
+        if (end == std::string::npos) end = raw.size();
+        std::string line = raw.substr(start, end - start);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        out.push_back(std::move(line));
+        if (end == raw.size()) break;
+        start = end + 1;
+    }
+    return out;
+}
+
+static void ProcessHostCommands(void* mgr, void** mvt, void* launchCb, int* g_err,
+                                bool& shutdownRequested) {
+    if (g_cmdDir.empty() || shutdownRequested) return;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path dir = fs::u8path(g_cmdDir);
+    if (!fs::exists(dir, ec) || ec) return;
+    std::vector<fs::path> cmds;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec) || ec) continue;
+        if (entry.path().extension() == L".cmd") cmds.push_back(entry.path());
+    }
+    if (cmds.empty()) return;
+    std::sort(cmds.begin(), cmds.end());
+    for (const auto& path : cmds) {
+        std::string raw = ReadBinaryUtf8Path(path.u8string());
+        fs::remove(path, ec);
+        auto lines = SplitLines(raw);
+        if (lines.empty() || lines[0].empty()) continue;
+        const std::string& op = lines[0];
+        const std::string reqId = lines.size() > 1 ? lines[1] : "";
+        if (op == "LAUNCH" && lines.size() >= 4) {
+            const std::string& appid = lines[2];
+            const std::string& cfgPath = lines[3];
+            std::string cfg = ReadBinaryUtf8Path(cfgPath);
+            if (appid.empty() || cfg.empty()) {
+                printf("[applet_cmd] op=launch req=%s appid=%s ok=0 reason=empty_cfg\n",
+                       reqId.c_str(), appid.c_str());
+                fflush(stdout);
+                continue;
+            }
+            g_activeLaunchAppid = appid;
+            g_launchedAppIds.push_back(appid);
+            const char* stableAppId = g_launchedAppIds.back().c_str();
+            uint64_t lr = ((Fn5)mvt[3])(mgr, (void*)stableAppId, (void*)cfg.data(),
+                                        (void*)cfg.size(), launchCb);
+            printf("[applet_cmd] op=launch req=%s appid=%s ret=0x%llx g_err=%d\n",
+                   reqId.c_str(), stableAppId, (unsigned long long)lr, g_err ? *g_err : 0);
+            fflush(stdout);
+            // Allow one command per pump tick so OnAppletEvent stays serialized.
+            return;
+        } else if (op == "CLOSE" && lines.size() >= 3) {
+            const std::string& appid = lines[2];
+            uint64_t cr = ((Fn2)mvt[4])(mgr, (void*)appid.c_str());
+            printf("[applet_cmd] op=close req=%s appid=%s ret=0x%llx\n",
+                   reqId.c_str(), appid.c_str(), (unsigned long long)cr);
+            fflush(stdout);
+        } else if (op == "SHUTDOWN") {
+            printf("[applet_cmd] op=shutdown req=%s\n", reqId.c_str());
+            fflush(stdout);
+            shutdownRequested = true;
+            return;
+        }
+    }
 }
 
 static int CountChildren(DWORD parent, const wchar_t* exe) {
@@ -740,6 +819,9 @@ int main() {
     }
     if (std::string v = GetEnvUtf8(L"WMPF_LAUNCH_CFG"); !v.empty()) {
         g_launchCfgFile = v;
+    }
+    if (std::string v = GetEnvUtf8(L"WMPF_CMD_DIR"); !v.empty()) {
+        g_cmdDir = v;
     }
     g_obsSec = ObservationSeconds(getenv("WMPF_OBS"));
     g_noPatch = getenv("WMPF_NO_PATCH") != nullptr;
@@ -1001,7 +1083,7 @@ int main() {
             "WMPF_NO_PATCH", "WMPF_USE_HANDLER", "WMPF_USE_CB", "WMPF_CDP",
             "WMPF_CDP_INSPECTOR", "WMPF_IBC_HANDLER", "WMPF_IBC_STROBJ",
             "WMPF_IBC_DELAY", "WMPF_IBC_SWAP", "WMPF_USE_HANDLER_OBJ",
-            "WMPF_LOGIN_DELAY", "WMPF_GERR", "WMPF_FORCE_GERR", "WMPF_APPID", "WMPF_LOGIN_EVENT", nullptr};
+            "WMPF_LOGIN_DELAY", "WMPF_GERR", "WMPF_FORCE_GERR", "WMPF_APPID", "WMPF_LOGIN_EVENT", "WMPF_CMD_DIR", nullptr};
         for (int i = 0; kEnvKeys[i]; ++i)
             SetEnvironmentVariableA(kEnvKeys[i], nullptr);
         printf("[env] WMPF_* 已清空（子进程不再继承）\n");
@@ -1322,22 +1404,31 @@ int main() {
     if (getenv("WMPF_LAUNCH_CB_HWND")) launchCb = (void*)hostHwnd;
     printf("[launch] cb=%p (hwnd=%p)\n", launchCb, (void*)hostHwnd);
     fflush(stdout);
-    uint64_t lr = ((Fn5)mvt[3])(mgr, (void*)kAppId, (void*)launch.data(),
+    g_activeLaunchAppid = kAppId;
+    g_launchedAppIds.push_back(kAppId);
+    uint64_t lr = ((Fn5)mvt[3])(mgr, (void*)g_launchedAppIds.back().c_str(), (void*)launch.data(),
                                 (void*)launch.size(), launchCb);
     printf("[launch] ret=0x%llx g_err=%d\n", (unsigned long long)lr, *g_err);
     fflush(stdout);
 
     // 10) 观察（判据：本次宿主名下是否出现 --type=renderer 进程）
     DWORD self = GetCurrentProcessId();
-    printf("[obs] loop start (%llds; 0=unlimited)\n", static_cast<long long>(g_obsSec));
+    printf("[obs] loop start (%llds; 0=unlimited; cmd_dir=%s)\n",
+           static_cast<long long>(g_obsSec), g_cmdDir.empty() ? "(none)" : g_cmdDir.c_str());
     fflush(stdout);
     int best = 0;
     const ULONGLONG obsBegan = GetTickCount64();
     const std::string closeFile = GetEnvUtf8(L"WMPF_CLOSE_APPID_FILE");
     bool bridgeClosed = false;
-    for (ULONGLONG i = 0; ObservationPending(obsBegan, GetTickCount64(), g_obsSec) &&
+    bool shutdownRequested = false;
+    const int tickMs = g_cmdDir.empty() ? 500 : 100;
+    const ULONGLONG obsLogEvery = g_cmdDir.empty() ? 1 : 5;
+    for (ULONGLONG i = 0; !shutdownRequested &&
+         ObservationPending(obsBegan, GetTickCount64(), g_obsSec) &&
          InterlockedCompareExchange(&g_hostCloseRequested, 0, 0) == 0; ++i) {
-        Pump(500);
+        Pump(tickMs);
+        ProcessHostCommands(mgr, mvt, launchCb, g_err, shutdownRequested);
+        if (shutdownRequested) break;
         if (!bridgeClosed && !closeFile.empty()) {
             std::string requested = ReadText(closeFile);
             if (!requested.empty() && requested == kAppId) {
@@ -1348,14 +1439,16 @@ int main() {
                 bridgeClosed = true;
             }
         }
-        int n = ReportRenderers(self, "obs");
-        if (n > best) best = n;
-        printf("[obs] t=%llums renderer=%d mgrRunner=%p mgr18=%p g_err=%d\n",
-               static_cast<unsigned long long>(GetTickCount64() - obsBegan), n, (void*)ReadU64(mgr, 0x10),
-               (void*)ReadU64(mgr, 0x18), *g_err);
-        fflush(stdout);
-        // 不限时会话仅由窗口关闭/外层 worker 结束，不因 renderer 出现而退出。
-        if (g_obsSec > 0 && !g_obsKeep && n > 0 && i > 4) break;
+        if ((i % obsLogEvery) == 0) {
+            int n = ReportRenderers(self, "obs");
+            if (n > best) best = n;
+            printf("[obs] t=%llums renderer=%d mgrRunner=%p mgr18=%p g_err=%d\n",
+                   static_cast<unsigned long long>(GetTickCount64() - obsBegan), n, (void*)ReadU64(mgr, 0x10),
+                   (void*)ReadU64(mgr, 0x18), *g_err);
+            fflush(stdout);
+            // 不限时会话仅由窗口关闭/外层 worker 结束，不因 renderer 出现而退出。
+            if (g_obsSec > 0 && !g_obsKeep && n > 0 && (i / obsLogEvery) > 4) break;
+        }
     }
     printf("[result] renderer_max=%d\n", best);
     ReportUserDirs("post-obs");
