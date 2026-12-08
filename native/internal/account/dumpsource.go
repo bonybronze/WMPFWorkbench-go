@@ -127,7 +127,38 @@ func copyDirectory(src, dst string) {
 // exact shape account.Client.Session() expects, sourced from the sidecar's
 // account.json. No network/token is involved.
 func readDumpAccount(cfg *config.Store) (map[string]any, map[string]any, error) {
-	path := filepath.Join(dumpRemoteHome(), "account.json")
+	return readDumpAccountFile(filepath.Join(dumpRemoteHome(), "account.json"))
+}
+
+func safeAccountFilename(accountID string) (string, bool) {
+	id := strings.TrimSpace(accountID)
+	if id == "" || strings.ContainsAny(id, `/\:*?"<>|`) || strings.Contains(id, "..") {
+		return "", false
+	}
+	return id + ".json", true
+}
+
+func readDumpAccountFor(cfg *config.Store, accountID string) (map[string]any, map[string]any, error) {
+	id := strings.TrimSpace(accountID)
+	if id == "" {
+		return readDumpAccount(cfg)
+	}
+	if env, creds, err := readDumpAccount(cfg); err == nil {
+		if strings.TrimSpace(text(creds["openid"])) == id {
+			return env, creds, nil
+		}
+		if acc, ok := env["account"].(map[string]any); ok && strings.TrimSpace(text(acc["openid"])) == id {
+			return env, creds, nil
+		}
+	}
+	name, ok := safeAccountFilename(id)
+	if !ok {
+		return nil, nil, errors.New("账号标识不合法")
+	}
+	return readDumpAccountFile(filepath.Join(dumpRemoteHome(), "accounts", name))
+}
+
+func readDumpAccountFile(path string) (map[string]any, map[string]any, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, nil, errors.New("授权账号文件不存在，请先扫码登录")
@@ -214,7 +245,11 @@ func (c *Client) dumpRequest(path, method string) (any, error) {
 
 // dumpSession builds a Session directly from the sidecar account file.
 func (c *Client) dumpSession(ctx context.Context) (Session, error) {
-	env, creds, err := readDumpAccount(c.Config)
+	return c.dumpSessionFor(ctx, "")
+}
+
+func (c *Client) dumpSessionFor(ctx context.Context, accountID string) (Session, error) {
+	env, creds, err := readDumpAccountFor(c.Config, accountID)
 	if err != nil {
 		return Session{}, err
 	}
@@ -244,9 +279,31 @@ func (c *Client) dumpSession(ctx context.Context) (Session, error) {
 // PersistDumpTokens writes refreshed UAL credentials back to the active
 // sidecar account.json so the next process starts with the rotated tokens.
 func PersistDumpTokens(accessToken, refreshToken string) error {
+	return PersistDumpTokensFor("", accessToken, refreshToken)
+}
+
+// PersistDumpTokensFor writes refreshed UAL credentials back to the active
+// account.json (if openID is empty or matches) and any matching per-account
+// file under <remote-home>/accounts/<openID>.json.
+func PersistDumpTokensFor(openID, accessToken, refreshToken string) error {
 	dumpTokensMu.Lock()
 	defer dumpTokensMu.Unlock()
-	path := filepath.Join(RemoteHome(), "account.json")
+	activePath := filepath.Join(RemoteHome(), "account.json")
+	activeErr := persistDumpTokensAt(activePath, openID, accessToken, refreshToken)
+	if id := strings.TrimSpace(openID); id != "" {
+		if name, ok := safeAccountFilename(id); ok {
+			accPath := filepath.Join(RemoteHome(), "accounts", name)
+			if _, statErr := os.Stat(accPath); statErr == nil {
+				if err := persistDumpTokensAt(accPath, id, accessToken, refreshToken); err != nil && activeErr == nil {
+					activeErr = err
+				}
+			}
+		}
+	}
+	return activeErr
+}
+
+func persistDumpTokensAt(path, expectedOpenID, accessToken, refreshToken string) error {
 	lockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	release, lockErr := config.AcquireLock(lockCtx, path+".lock")
 	cancel()
@@ -264,6 +321,11 @@ func PersistDumpTokens(accessToken, refreshToken string) error {
 	acc, ok := root["account"].(map[string]any)
 	if !ok {
 		return errors.New("account.json 缺少 account 对象")
+	}
+	if expected := strings.TrimSpace(expectedOpenID); expected != "" {
+		if fileOpenID, _ := acc["openid"].(string); fileOpenID != "" && fileOpenID != expected {
+			return nil
+		}
 	}
 	session, ok := acc["session"].(map[string]any)
 	if !ok {

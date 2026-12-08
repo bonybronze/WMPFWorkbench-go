@@ -183,16 +183,52 @@ func text(v any) string {
 	}
 	return fmt.Sprint(v)
 }
+func (c *Client) AccountKey(ctx context.Context) string {
+	if c == nil {
+		return ""
+	}
+	if dumpMode(c.Config) {
+		if env, creds, err := readDumpAccount(c.Config); err == nil {
+			if id := strings.TrimSpace(text(creds["openid"])); id != "" {
+				return id
+			}
+			if acc, ok := env["account"].(map[string]any); ok {
+				if id := strings.TrimSpace(text(acc["openid"])); id != "" {
+					return id
+				}
+				if id := strings.TrimSpace(text(acc["id"])); id != "" {
+					return id
+				}
+			}
+		}
+	}
+	if c.Config != nil {
+		if cfg, err := c.Config.Read(); err == nil {
+			if ref := strings.TrimSpace(config.String(cfg, "selected_account")); ref != "" {
+				return ref
+			}
+		}
+	}
+	return ""
+}
+
 func (c *Client) Session(ctx context.Context) (Session, error) {
+	return c.SessionFor(ctx, "")
+}
+
+func (c *Client) SessionFor(ctx context.Context, accountID string) (Session, error) {
 	result := Session{}
 	if dumpMode(c.Config) {
-		return c.dumpSession(ctx)
+		return c.dumpSessionFor(ctx, accountID)
 	}
-	cfg, err := c.Config.Read()
-	if err != nil {
-		return result, err
+	ref := strings.TrimSpace(accountID)
+	if ref == "" {
+		cfg, err := c.Config.Read()
+		if err != nil {
+			return result, err
+		}
+		ref = config.String(cfg, "selected_account")
 	}
-	ref := config.String(cfg, "selected_account")
 	if ref == "" {
 		return result, errors.New("请扫码登录并选择账号")
 	}

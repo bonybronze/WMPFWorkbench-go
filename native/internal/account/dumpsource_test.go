@@ -90,3 +90,54 @@ func TestPersistDumpTokens(t *testing.T) {
 		t.Fatalf("cookies not updated: %#v", cookies)
 	}
 }
+
+func TestAccountKeyAndSessionFor(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("WXAPKG_REMOTE_HOME", home)
+	activeJSON := `{"schema":2,"account":{"nick_name":"accA","state":"online","openid":"owACC_A","session":{"login_buffer":"BUFA","ual":{"access_token":"TOKA","open_id":"owACC_A","refresh_token":"REFA","login_type":"WX","scope":"snsapi_runtime_pcsdk","expires_in":7200}}}}`
+	otherJSON := `{"schema":2,"account":{"nick_name":"accB","state":"online","openid":"owACC_B","session":{"login_buffer":"BUFB","ual":{"access_token":"TOKB","open_id":"owACC_B","refresh_token":"REFB","login_type":"WX","scope":"snsapi_runtime_pcsdk","expires_in":7200}}}}`
+	if err := os.WriteFile(filepath.Join(home, "account.json"), []byte(activeJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "accounts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "accounts", "owACC_B.json"), []byte(otherJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.New(filepath.Join(t.TempDir(), "config.json"))
+	_, _ = cfg.Update(context.Background(), map[string]any{"login_mode": "dump"})
+	client := New(cfg)
+
+	if key := client.AccountKey(context.Background()); key != "owACC_A" {
+		t.Fatalf("AccountKey = %q, want owACC_A", key)
+	}
+	sB, err := client.SessionFor(context.Background(), "owACC_B")
+	if err != nil {
+		t.Fatalf("SessionFor(owACC_B): %v", err)
+	}
+	if sB.SDKToken != "TOKB" || sB.LoginBuffer != "BUFB" || sB.Pairs["openid"] != "owACC_B" {
+		t.Fatalf("unexpected SessionFor(owACC_B): %+v", sB)
+	}
+	if _, err := client.SessionFor(context.Background(), "../account"); err == nil {
+		t.Fatalf("expected path traversal accountID to fail")
+	}
+	if err := PersistDumpTokensFor("owACC_B", "NEW_B", "NEW_REFB"); err != nil {
+		t.Fatalf("PersistDumpTokensFor: %v", err)
+	}
+	sB2, err := client.SessionFor(context.Background(), "owACC_B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sB2.SDKToken != "NEW_B" || sB2.Pairs["refreshtoken"] != "NEW_REFB" {
+		t.Fatalf("owACC_B tokens not persisted: %+v", sB2)
+	}
+	// Active account A must remain untouched when persisting for B.
+	sA, err := client.Session(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sA.SDKToken != "TOKA" {
+		t.Fatalf("account A unexpectedly modified: %+v", sA)
+	}
+}

@@ -21,15 +21,33 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"wmpfworkbench/internal/account"
 	"wmpfworkbench/internal/app"
 )
 
+type refreshFlight struct {
+	done    chan struct{}
+	access  string
+	refresh string
+	err     error
+}
+
+type recentRefresh struct {
+	fromAccess string
+	access     string
+	refresh    string
+	at         time.Time
+}
+
 type Client struct {
-	Session  func(context.Context) (account.Session, error)
-	HTTP     *http.Client
-	Endpoint string
+	Session         func(context.Context) (account.Session, error)
+	HTTP            *http.Client
+	Endpoint        string
+	refreshMu       sync.Mutex
+	refreshInFlight map[string]*refreshFlight
+	recentRefreshes map[string]recentRefresh
 }
 
 func New(a *account.Client) *Client {
@@ -154,19 +172,94 @@ func (c *Client) post(ctx context.Context, session account.Session, path string,
 }
 
 func (c *Client) refreshAndApply(ctx context.Context, session *account.Session) error {
-	access, refresh, err := c.refreshAccessToken(ctx, *session)
+	if session == nil {
+		return errors.New("账号会话为空")
+	}
+	if session.Pairs == nil {
+		session.Pairs = map[string]string{}
+	}
+	key := strings.TrimSpace(session.Pairs["openid"])
+	if key == "" {
+		key = "default"
+	}
+	oldAccess := session.SDKToken
+
+	c.refreshMu.Lock()
+	if c.refreshInFlight == nil {
+		c.refreshInFlight = map[string]*refreshFlight{}
+	}
+	if c.recentRefreshes == nil {
+		c.recentRefreshes = map[string]recentRefresh{}
+	}
+	// If another concurrent launch just rotated this exact expired access_token
+	// within the last 60s, reuse the rotated credentials instead of calling
+	// pcyyb_refresh_token again with the already-rotated refresh_token.
+	if rec, ok := c.recentRefreshes[key]; ok && oldAccess != "" && rec.fromAccess == oldAccess && time.Since(rec.at) < 60*time.Second {
+		c.refreshMu.Unlock()
+		applyRefreshedTokens(session, rec.access, rec.refresh)
+		return nil
+	}
+	if flight, ok := c.refreshInFlight[key]; ok {
+		c.refreshMu.Unlock()
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return flight.err
+			}
+			applyRefreshedTokens(session, flight.access, flight.refresh)
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	flight := &refreshFlight{done: make(chan struct{})}
+	c.refreshInFlight[key] = flight
+	snapshot := *session
+	c.refreshMu.Unlock()
+
+	// Run the upstream refresh under a detached timeout so cancelling one
+	// waiter does not abort the shared refresh for peer launches.
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	access, refresh, err := c.refreshAccessToken(refreshCtx, snapshot)
+	cancel()
+	if err == nil {
+		if perr := account.PersistDumpTokensFor(snapshot.Pairs["openid"], access, refresh); perr != nil && !errors.Is(perr, os.ErrNotExist) {
+			err = perr
+		}
+	}
+
+	c.refreshMu.Lock()
+	flight.access = access
+	flight.refresh = refresh
+	flight.err = err
+	if err == nil {
+		c.recentRefreshes[key] = recentRefresh{
+			fromAccess: oldAccess,
+			access:     access,
+			refresh:    refresh,
+			at:         time.Now(),
+		}
+	}
+	delete(c.refreshInFlight, key)
+	close(flight.done)
+	c.refreshMu.Unlock()
+
 	if err != nil {
 		return err
+	}
+	applyRefreshedTokens(session, access, refresh)
+	return nil
+}
+
+func applyRefreshedTokens(session *account.Session, access, refresh string) {
+	if session.Pairs == nil {
+		session.Pairs = map[string]string{}
 	}
 	session.SDKToken = access
 	session.Pairs["accesstoken"] = access
 	session.Pairs["refreshtoken"] = refresh
 	session.Cookie = replaceCookieValue(session.Cookie, "accesstoken", access)
 	session.Cookie = replaceCookieValue(session.Cookie, "refreshtoken", refresh)
-	if err := account.PersistDumpTokens(access, refresh); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
 }
 
 // refreshAccessToken renews an expired UAL access_token via the signed
