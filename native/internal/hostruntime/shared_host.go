@@ -1312,7 +1312,10 @@ func (m *Manager) CloseAppletOnHost(sessionID, appid string) (bool, error) {
 	if h.byAppID[appid] == s {
 		delete(h.byAppID, appid)
 		delete(h.portRoutes, appid)
-		delete(h.windowPolicy, appid)
+		// Keep the closing applet's window policy pinned to "hide" until its
+		// HWND is actually destroyed by CloseApplet, so the 30ms observer loop
+		// never falls back to "*=show" and flashes the bridge window.
+		h.windowPolicy[appid] = "hide"
 	}
 	_ = h.writePortRoutesLocked()
 	_ = h.writeWindowPolicyLocked()
