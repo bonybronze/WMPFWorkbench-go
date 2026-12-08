@@ -1134,6 +1134,12 @@
           "type": "string",
           "description": "运行会话 ID",
           "title": "会话 ID"
+        },
+        "include_page_map": {
+          "type": "boolean",
+          "default": false,
+          "title": "附带静态页面图谱",
+          "description": "true 时从已还原源码（L1/L2）提取 route -> handlers/open-type -> APIs 静态图谱（page_map）"
         }
       },
       "required": [
@@ -1998,6 +2004,384 @@
       "required": [
         "ids"
       ]
+    }
+  },
+  {
+    "name": "applet.inspect",
+    "description": "分层观察当前小程序运行态：自动识别渲染类型（webview/webview-h5/skyline/canvas）与前端框架（native/uni-app/taro），返回页面栈、活跃页状态摘要、弹窗记录与异常计数。\n\ndepth=light（默认，极省 Token）仅返状态与页面栈；depth=ui 扫描栈顶活跃渲染帧（穿透 Shadow DOM 与 <web-view> H5）返回视口内可交互元素 @eN/@hN 列表；depth=full 附带裁剪后的完整 page.data 与 Storage。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前 Agent 绑定的默认会话"
+        },
+        "depth": {
+          "type": "string",
+          "enum": [
+            "light",
+            "ui",
+            "full"
+          ],
+          "default": "light",
+          "description": "观察深度：light（默认，状态摘要）| ui（含可交互元素 @eN）| full（含完整裁剪 data 与 Storage）"
+        },
+        "max_elements": {
+          "type": "integer",
+          "default": 60,
+          "description": "depth=ui/full 时最多返回的交互元素数量（1-150）"
+        },
+        "include_storage": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否返回本地 Storage 键与摘要"
+        },
+        "include_hidden_elements": {
+          "type": "boolean",
+          "default": false,
+          "description": "是否包含不可见/视口外元素（默认 false 过滤噪声）"
+        }
+      }
+    }
+  },
+  {
+    "name": "applet.act",
+    "description": "双轨执行小程序交互与控制动作，并自动返回降噪后的「因果证据包（causal_trace：路由变化、data_diff、本次新触发的业务请求/wxapi/云函数、弹窗文案、console 报错）」。\n\n支持动作：\n• 渲染层主轨道（通吃 native/uni-app/taro/自定义组件/open-type）：tap、input、scroll、tap_xy（全窗口坐标点击，可命中 flue.dll 原生标题栏/返回键/弹窗及 WebView/Canvas）、swipe（全窗口拖拽/滑动）\n• 逻辑层与门槛轨道：navigate、back、set_data、invoke_handler、set_dialog_policy（按会话隔离）、mock_location（按会话隔离）、clear_storage、wait",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "required": [
+        "action"
+      ],
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前 Agent 绑定的默认会话"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "tap",
+            "input",
+            "scroll",
+            "tap_xy",
+            "swipe",
+            "navigate",
+            "back",
+            "set_data",
+            "invoke_handler",
+            "set_dialog_policy",
+            "mock_location",
+            "clear_storage",
+            "wait"
+          ],
+          "description": "动作类型"
+        },
+        "ref": {
+          "type": "string",
+          "description": "tap/input：来自 applet.inspect(depth=ui) 的元素引用（如 @e1、@h1）"
+        },
+        "text": {
+          "type": "string",
+          "description": "tap/input：按可见文本或 placeholder 匹配元素"
+        },
+        "selector": {
+          "type": "string",
+          "description": "tap/input：按 CSS 选择器匹配（穿透 Shadow DOM）"
+        },
+        "index": {
+          "type": "integer",
+          "default": 0,
+          "description": "按 text/selector 命中多个元素时的索引"
+        },
+        "value": {
+          "type": "string",
+          "description": "input：要输入的文本"
+        },
+        "clear": {
+          "type": "boolean",
+          "default": true,
+          "description": "input：输入前是否清空原值"
+        },
+        "submit": {
+          "type": "boolean",
+          "default": false,
+          "description": "input：输入后是否发送 Enter 确认"
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "down",
+            "up",
+            "left",
+            "right"
+          ],
+          "default": "down",
+          "description": "scroll：滚动方向"
+        },
+        "distance": {
+          "type": "integer",
+          "default": 420,
+          "description": "scroll：滚动像素距离"
+        },
+        "to_text": {
+          "type": "string",
+          "description": "scroll：滚动直到包含该文本的元素进入视口"
+        },
+        "container_ref": {
+          "type": "string",
+          "description": "scroll：指定滚动物容器引用（如 wx-scroll-view）"
+        },
+        "x": {
+          "type": "number",
+          "description": "tap_xy：目标 X 坐标（window 模式下与 applet.screenshot 1:1 像素对齐；viewport_ratio 为 0..1 比例）"
+        },
+        "y": {
+          "type": "number",
+          "description": "tap_xy：目标 Y 坐标"
+        },
+        "from_x": {
+          "type": "number",
+          "description": "swipe：起点 X"
+        },
+        "from_y": {
+          "type": "number",
+          "description": "swipe：起点 Y"
+        },
+        "to_x": {
+          "type": "number",
+          "description": "swipe：终点 X"
+        },
+        "to_y": {
+          "type": "number",
+          "description": "swipe：终点 Y"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "default": 260,
+          "description": "swipe：滑动时长（毫秒）"
+        },
+        "coord_space": {
+          "type": "string",
+          "enum": [
+            "window",
+            "viewport_ratio",
+            "webview"
+          ],
+          "default": "window",
+          "description": "tap_xy/swipe 坐标系：window（默认，完整原生窗口像素）| viewport_ratio（0..1 相对窗口比例）| webview（纯 WebView CDP 坐标）"
+        },
+        "input_mode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "message",
+            "os",
+            "cdp"
+          ],
+          "default": "auto",
+          "description": "tap_xy 注入方式：auto/message（后台窗口无焦点点击）| os（SendInput 硬件级点击）| cdp（纯 WebView）"
+        },
+        "path": {
+          "type": "string",
+          "description": "navigate：小程序路由路径"
+        },
+        "method": {
+          "type": "string",
+          "description": "navigate：可选指定导航方法"
+        },
+        "delta": {
+          "type": "integer",
+          "default": 1,
+          "description": "back：返回页面层数"
+        },
+        "data": {
+          "type": "object",
+          "description": "set_data：要写入栈顶页面或组件的键值对象"
+        },
+        "handler": {
+          "type": "string",
+          "description": "invoke_handler：要调用的页面或组件方法名"
+        },
+        "component_selector": {
+          "type": "string",
+          "description": "set_data/invoke_handler：可选自定义组件选择器"
+        },
+        "event": {
+          "type": "object",
+          "description": "invoke_handler：可选自定义事件对象"
+        },
+        "modal": {
+          "type": "string",
+          "enum": [
+            "observe",
+            "confirm",
+            "cancel"
+          ],
+          "description": "set_dialog_policy：wx.showModal 策略"
+        },
+        "action_sheet": {
+          "type": "string",
+          "description": "set_dialog_policy：wx.showActionSheet 策略（observe | cancel | index:N）"
+        },
+        "authorize": {
+          "type": "string",
+          "enum": [
+            "observe",
+            "allow",
+            "deny"
+          ],
+          "description": "set_dialog_policy：wx.authorize 策略"
+        },
+        "privacy": {
+          "type": "string",
+          "enum": [
+            "observe",
+            "allow",
+            "deny"
+          ],
+          "description": "set_dialog_policy：隐私授权弹窗策略"
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "mock_location：是否启用虚拟定位"
+        },
+        "latitude": {
+          "type": "number",
+          "description": "mock_location：纬度"
+        },
+        "longitude": {
+          "type": "number",
+          "description": "mock_location：经度"
+        },
+        "accuracy": {
+          "type": "number",
+          "default": 30,
+          "description": "mock_location：定位精度（米）"
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "clear_storage：要清除的键列表（省略则清空全部）"
+        },
+        "wait_for": {
+          "type": "object",
+          "description": "动作后等待条件：{ idle_ms, timeout_ms, route_change, url_contains, text_appear, text_disappear }",
+          "properties": {
+            "idle_ms": {
+              "type": "integer"
+            },
+            "timeout_ms": {
+              "type": "integer"
+            },
+            "route_change": {
+              "type": "boolean"
+            },
+            "url_contains": {
+              "type": "string"
+            },
+            "text_appear": {
+              "type": "string"
+            },
+            "text_disappear": {
+              "type": "string"
+            }
+          }
+        },
+        "include_noise": {
+          "type": "boolean",
+          "default": false,
+          "description": "true 时 causal_trace 不过滤图片/字体/统计埋点请求"
+        }
+      }
+    }
+  },
+  {
+    "name": "applet.screenshot",
+    "description": "截取小程序完整窗口画面（含 flue.dll 渲染的原生标题栏、返回键、胶囊、原生弹窗、WebView/Canvas/Skyline），隐藏/cloaked 窗口同样支持无闪烁截取；内置共享宿主并发信号量与非黑屏量化校验（non_blank / luma_std）。\n\nmode=window（默认）截取完整原生 HWND 窗口，坐标与 applet.act(tap_xy, coord_space=window) 1:1 对齐；mode=cdp 仅截 WebView 区域。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前 Agent 绑定的默认会话"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "window",
+            "cdp"
+          ],
+          "default": "window",
+          "description": "截屏模式：window（默认，完整原生窗口）| cdp（仅 WebView）"
+        },
+        "annotate": {
+          "type": "boolean",
+          "default": false,
+          "description": "true 时在图上叠加最近一次 @eN 交互元素红框标注"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "jpeg",
+            "png"
+          ],
+          "default": "jpeg",
+          "description": "图片格式"
+        },
+        "quality": {
+          "type": "integer",
+          "default": 80,
+          "description": "JPEG 质量（30-95）"
+        },
+        "max_width": {
+          "type": "integer",
+          "default": 960,
+          "description": "最大输出宽度（等比缩放），同时返回原窗口宽高与 scale"
+        },
+        "return_base64": {
+          "type": "boolean",
+          "default": false,
+          "description": "体积 <=35KB 时内联返回 base64；默认落盘返回 path"
+        }
+      }
+    }
+  },
+  {
+    "name": "applet.trace",
+    "description": "查看、导出或清空当前小程序会话的自动化操作因果轨迹（记录每步动作、路由变化、触发的 request_ids 与弹窗），便于问题复现与审计报告整理。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：指定多小程序并发调试下的目标会话 ID；省略时使用当前 Agent 绑定的默认会话"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "export",
+            "clear"
+          ],
+          "default": "list",
+          "description": "list 查看轨迹 | export 导出 JSON 文件 | clear 清空"
+        },
+        "limit": {
+          "type": "integer",
+          "default": 50,
+          "description": "返回的最大步数"
+        }
+      }
     }
   }
 ]

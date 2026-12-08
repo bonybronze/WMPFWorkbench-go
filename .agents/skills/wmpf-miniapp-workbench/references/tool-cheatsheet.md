@@ -1,10 +1,11 @@
 # WMPF Workbench MCP 工具速查与脚本模板
 
-## 1. 工具分类总览（51 个工具）
+## 1. 工具分类总览（55 个工具）
 
 | 分类 | 工具列表 | 说明 |
 |---|---|---|
-| 账号与发现 | `login_status`, `search_mini_programs`, `get_app_detail`, `index`, `package.resolve` | 账号状态、搜索 `appid`、本地包索引 |
+| 自动化交互与观察 | `applet.inspect`, `applet.act`, `applet.screenshot`, `applet.trace` | 分层观察（渲染/框架/Shadow DOM `@eN`）、双轨交互+因果证据包、完整窗口截屏与全窗口坐标点击、复现轨迹 |
+| 账号与发现 | `login_status`, `search_mini_programs`, `get_app_detail`, `index`, `package.resolve` | 账号状态、搜索 `appid`、本地包索引与三层 `source_readiness` |
 | 生命周期与窗口 | `launch`, `close_runtime`, `set_window_visibility`, `runtime_status`, `jump_mini_program`, `confirm_phone_dialog`, `platform.spoof` | 启动/关闭/显隐/二跳/弹窗/平台伪装 |
 | CDP 基础调试 | `cdp_local_targets`, `cdp_connect`, `cdp_select`, `cdp_evaluate`, `cdp_send`, `cdp_events`, `cdp_scripts`, `console.list`, `console.eval`, `cdp.breakpoint` | 底层求值、脚本读取、事件流、控制台、断点 |
 | 流量抓包与拦截 | `network`, `fetch`, `netlog` | HTTP/WS 抓包查询与对比、请求拦截改包、离线 NetLog |

@@ -48,6 +48,7 @@ func TestFrozenCatalog(t *testing.T) {
 		"route.list", "route.navigate", "route.guard", "userscript.reload",
 		"get_app_detail", "extract_api_surface", "decrypt_wxapkg", "export_mini_program",
 		"scan.run", "package.resolve",
+		"applet.inspect", "applet.act", "applet.screenshot", "applet.trace",
 	}
 	byName := map[string]Tool{}
 	for _, tool := range tools {

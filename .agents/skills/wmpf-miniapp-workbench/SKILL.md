@@ -61,17 +61,20 @@ description: >-
 - 首次冷启动约 25~35 秒，同账号后续热启动约 3~5 秒；未收录小程序会自动走 `two_hop`（跳板二跳），无需手动配置跳板。
 - 就绪后（`state == "debug_ready"`），**后端已自动建立 CDP 连接、安装捕获 Hook 并绑定当前 Agent 的默认会话**，直接调用后续工具即可，无需手动调用 `cdp_local_targets` / `cdp_connect`。
 
-### Step 3：开展分析（按需组合）
-- **网络抓包（HTTP / WebSocket）**：`network({ action: "list" })` → `network({ action: "get", request_id, include_body: true, include_post_data: true })` / `network({ action: "search", pattern })` / `network({ action: "ws_list" })`。
-- **请求拦截改包**：`fetch({ action: "enable", patterns: ["*api*"] })` → `fetch({ action: "list" })` → `continue` / `fulfill` / `fail`；结束后务必 `fetch({ action: "disable" })`。
-- **路由枚举与页面跳转**：`route.list` → `route.navigate({ path: "/pages/..." })`；如需防止小程序自动跳走登录页，开启 `route.guard({ enabled: true })`。
-- **小程序 API 与云函数**：`wxapi.list` / `wxapi.replay`、`cloud_capture.list` / `cloud_capture.replay`。
-- **JS 求值与断点逆向**：
-  - 轻量求值用 `console.eval` 或 `cdp_evaluate`；
-  - 源码查看用 `cdp_scripts`；
-  - 断点调试用 `cdp.breakpoint`（`set` / `wait` / `eval` / `set_var` / `step` / `resume`）。
-- **手机号授权弹窗**：遇到 `wx.getPhoneNumber` 原生弹窗，调用 `confirm_phone_dialog({ action: "allow" })`（或 `deny`）；CDP 无法点击该弹窗。
-- **实时显隐窗口**：需要肉眼观察界面时调 `set_window_visibility({ hide: false })`，看毕调 `set_window_visibility({ hide: true })`。
+### Step 3：开展自动化交互与分析（高层闭环 + 深度逆向）
+- **分层观察 (`applet.inspect`)**：
+  - 先调 `applet.inspect({ depth: "light" })`（<500 tokens）看清 `renderer_type`（`webview`/`webview-h5`/`skyline`/`canvas`）、`framework`（`native`/`uni-app`/`taro`）、页面栈与状态摘要；
+  - 需要点击/输入时调 `applet.inspect({ depth: "ui" })` 获取栈顶活跃页（含 Shadow DOM 与 `<web-view>` H5）的 `@eN`/`@hN` 可交互元素。
+- **双轨动作 + 因果证据包 (`applet.act`)**：
+  - **渲染层主轨道**（通吃 native/uni-app/taro/`open-type` 按钮）：`tap`、`input`、`scroll`、`tap_xy`（`coord_space="window"` 可直接点中 `flue.dll` 原生标题栏/返回键/弹窗及 WebView/Canvas）、`swipe`；
+  - **逻辑层与门槛轨道**：`navigate`、`back`、`set_data`、`invoke_handler`、`set_dialog_policy`（按会话隔离）、`mock_location`（虚拟定位）、`clear_storage`、`wait`；
+  - 每次 `applet.act` 自动返回降噪后的 **`causal_trace`**（路由变化、`data_diff`、本次新触发的业务请求/`wxapi`/云函数、弹窗与报错），一步顶四步。
+- **完整窗口截屏 (`applet.screenshot`)**：
+  - `applet.screenshot({ mode: "window", annotate: true })` 截取完整原生窗口（含 `flue.dll` 标题栏/弹窗 + WebView/Canvas，隐藏窗口亦支持无闪烁截屏），坐标与 `applet.act({ action: "tap_xy", coord_space: "window" })` 1:1 对齐。
+- **操作轨迹导出 (`applet.trace`)**：随时 `list`/`export` 复现步骤与关联 `request_ids`。
+- **深度抓包/改包/断点**：`network`、`fetch`、`wxapi.list`/`replay`、`cloud_capture.list`/`replay`、`console.eval`、`cdp_scripts`、`cdp.breakpoint`（默认开启反调试免疫 `setSkipAllPauses`，设断点自动解除并带超时保护）。
+- **手机号授权弹窗**：遇到 `wx.getPhoneNumber` 原生弹窗可用 `confirm_phone_dialog({ action: "allow" })` 或 `applet.screenshot` + `tap_xy(coord_space="window")`。
+- **实时显隐窗口**：随时调用 `set_window_visibility({ hide: false | true })`。
 
 ### Step 4：清理会话
 - 分析结束后务必调用 `close_runtime({ session_id })` 释放小程序进程（仅关闭目标小程序，不影响共享宿主上其他并发会话；最后一个会话关闭时会自动清理全部宿主进程）。
@@ -94,8 +97,8 @@ description: >-
 1. **业务 JS 在 `iframe[name=appContext]` 内，不在顶层 `window`**
    - 直接在 `console.eval` / `cdp_evaluate` 执行 `wx.xxx` 或 `getCurrentPages()` 会报 `ReferenceError`。
    - 正确写法：先取 `const w = document.querySelector('iframe[name=appContext]')?.contentWindow`，再访问 `w.wx`、`w.__wxConfig`、`w.getCurrentPages()`。
-2. **本 MCP 不是 Playwright**
-   - 没有内置截图或 DOM 点击工具；页面切换优先用 `route.navigate`，接口复现优先用 `wxapi.replay` / `cloud_capture.replay`。
+2. **全窗口视觉与坐标对齐**
+   - `applet.screenshot({ mode: "window" })` 截取的是完整原生窗口（含 `flue.dll` 渲染的标题栏、返回键、胶囊与原生弹窗），其像素坐标与 `applet.act({ action: "tap_xy", coord_space: "window" })` / `swipe` 严格 1:1 对应；需要硬件级鼠标输入时可传 `input_mode: "os"`（需窗口可见）。
 3. **搜索防风控**
    - `search_mini_programs` 的 `wechat` / `yyb` 源均使用登录账号请求线上服务，结果缓存 10 分钟；切勿在循环里批量搜词。
 4. **验证与收尾**
