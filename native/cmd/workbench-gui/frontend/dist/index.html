@@ -535,6 +535,7 @@ function renderSessions(rows) {
     tr.className = row.session_id === state.selectedSession ? 'selected' : '';
     const shownAppid = row.active_appid || row.appid;
     const jumpMark = row.jumped ? ' <span class="muted">（跳转）</span>' : '';
+    const sharedMark = row.shared_host ? ` <span class="muted" title="共享宿主: ${esc(String(row.host_id || ''))}">[共享宿主]</span>` : '';
     const debugUrl = debugListUrl(row.cdp_websocket);
     const debugReady = row.state === 'debug_ready' || row.debug_connected === true;
     const isAlive = row.state !== 'closed' && row.state !== 'error';
@@ -548,7 +549,7 @@ function renderSessions(rows) {
     const debugCell = debugReady && debugUrl
       ? `<button class="debug-link" data-url="${esc(debugUrl)}" title="${esc(debugUrl)}">打开调试器${portSuffix}</button>${winToggleBtn}${closeRowBtn}`
       : `<span class="muted">等待就绪${portSuffix}</span>${winToggleBtn}${closeRowBtn}`;
-    tr.innerHTML = `<td>${esc(shownAppid)}${jumpMark}</td><td>${esc(row.state)}</td>
+    tr.innerHTML = `<td>${esc(shownAppid)}${jumpMark}${sharedMark}</td><td>${esc(row.state)}</td>
       <td>${row.login_confirmed ? '已确认' : '等待'}</td>
       <td>${row.debug_connected ? '调试已连接' : '等待连接'}<br>
         <span class="muted">${row.hide_window === true ? '窗口已隐藏' : row.hide_window === false ? '窗口可见' : '窗口状态未知'}</span></td>

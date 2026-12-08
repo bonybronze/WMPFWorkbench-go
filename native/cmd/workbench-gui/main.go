@@ -781,7 +781,14 @@ func (b *Backend) Launch(appid, entry string, seconds int, hide bool, androidMod
 			}
 			b.logf("会话启动失败：%s（%s）", detail, ctxInfo)
 		} else {
-			b.logf("会话已创建：%v（%s）", row["state"], ctxInfo)
+			extra := ""
+			if row["shared_host"] == true {
+				extra = fmt.Sprintf(", 共享宿主=%v", row["host_id"])
+			}
+			if port := row["cdp_port"]; port != nil && fmt.Sprint(port) != "0" {
+				extra += fmt.Sprintf(", cdp_port=%v", port)
+			}
+			b.logf("会话已创建：%v（%s%s）", row["state"], ctxInfo, extra)
 		}
 	}
 	return result, nil
