@@ -42,13 +42,13 @@ func ClassifyLoginError(err error) LoginDiagnostic {
 		(strings.Contains(lower, "探测") && strings.Contains(lower, "无法")):
 		return LoginDiagnostic{
 			Code:    "sidecar_probe_inconclusive",
-			Message: "无法确认授权服务版本，未自动替换进程；请检查端口占用，或更新到最新 1.1.0 后重启工作台。",
+			Message: "无法确认授权服务版本，未自动替换进程；请检查端口占用，或更新到最新 1.1.1 后重启工作台。",
 			Detail:  "HTTP 405 / probe_inconclusive",
 		}
 	case strings.Contains(text, "旧版 wxapkg-dump") || strings.Contains(text, "不支持账号保活"):
 		return LoginDiagnostic{
 			Code:    "sidecar_outdated",
-			Message: "检测到旧版授权服务，工作台正在尝试替换；若仍失败请更新到最新 1.1.0 并重启。",
+			Message: "检测到旧版授权服务，工作台正在尝试替换；若仍失败请更新到最新 1.1.1 并重启。",
 			Detail:  "sidecar_outdated",
 		}
 	case strings.Contains(lower, "session unknown") || strings.Contains(lower, "login session"):
