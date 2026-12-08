@@ -58,6 +58,14 @@ if (-not $WxapkgDumpExe -or -not (Test-Path -LiteralPath $WxapkgDumpExe)) {
 Copy-Item -LiteralPath $WxapkgDumpExe (Join-Path $bundleBin 'wxapkg-dump.exe') -Force
 Write-Output ("bundled wxapkg-dump.exe: {0}" -f $WxapkgDumpExe)
 
+# Drop any stale helper binaries left in bundle/bin (e.g. legacy yyb-login-service.exe)
+# so //go:embed bin/* only ships the four helpers wired in bundle.Apply().
+$expectedHelpers = @('wmpf-observer.exe', 'wmpfhost_integrated.exe', 'wxapkg-offline.exe', 'wxapkg-dump.exe')
+Get-ChildItem -LiteralPath $bundleBin -Filter '*.exe' -File | Where-Object { $_.Name -notin $expectedHelpers } | ForEach-Object {
+    Remove-Item -LiteralPath $_.FullName -Force
+    Write-Output ("removed stale bundled exe: {0}" -f $_.Name)
+}
+
 # 2. Icon from the original project (no custom artwork).
 $rsrc = (Get-Command rsrc -ErrorAction SilentlyContinue).Source
 if (-not $rsrc) { $rsrc = Join-Path (go env GOPATH) 'bin\rsrc.exe' }
