@@ -59,12 +59,22 @@ type Manager struct {
 	CDPProbe func(context.Context, string) bool
 	// OnSetup runs after a mini program setupContext. The service uses it to
 	// re-apply matching userscripts when a new runtime/context is created.
-	OnSetup  func(context.Context, string)
-	mu       sync.Mutex
-	rows     map[string]*session
-	closing  bool
-	fixture  bool
-	validate func(context.Context) error
+	OnSetup func(context.Context, string)
+	// OnSetupSession is the session-aware form of OnSetup used in multi-applet
+	// mode so setup callbacks always target the owning session's CDP bridge.
+	OnSetupSession func(context.Context, string, string)
+	// SharedHostEnabled enables the two-tier HostPool keyed by account identity
+	// so multiple applets on the same WeChat account share one WMPF host and
+	// never trigger ilink same-account kicks.
+	SharedHostEnabled bool
+	mu                sync.Mutex
+	rows              map[string]*session
+	hosts             map[string]*sharedHost
+	jumpLocks         map[string]chan struct{}
+	closing           bool
+	fixture           bool
+	validate          func(context.Context) error
+	sharedWorkerFn    func(*sharedHost, *session, string)
 }
 type session struct {
 	id, appid, entry, dir, state, message string
@@ -109,6 +119,9 @@ type session struct {
 	workerPID, hostPID, initialHostPID             int
 	hostRebindSeen                                 bool
 	recentEvents                                   []string
+	host                                           *sharedHost
+	accountKey                                     string
+	routedAppIDs                                   []string
 }
 
 func New(p app.Paths, cfg *config.Store, a *account.Client) *Manager {
@@ -129,11 +142,12 @@ func New(p app.Paths, cfg *config.Store, a *account.Client) *Manager {
 	if cdpPort < 1 || cdpPort > 65535 {
 		cdpPort = 62000
 	}
-	m := &Manager{Paths: p, Config: cfg, Account: a, Worker: worker, Host: host, TargetAddress: fmt.Sprintf("127.0.0.1:%d", targetPort), CDPAddress: fmt.Sprintf("127.0.0.1:%d", cdpPort), rows: map[string]*session{}}
-	m.Mint = launch.New(a).Mint
-	m.MintFresh = launch.New(a).MintFresh
-	m.MintLaunch = launch.New(a).MintLaunch
-	m.MintLoginBuffer = launch.New(a).MintLoginBuffer
+	m := &Manager{Paths: p, Config: cfg, Account: a, Worker: worker, Host: host, TargetAddress: fmt.Sprintf("127.0.0.1:%d", targetPort), CDPAddress: fmt.Sprintf("127.0.0.1:%d", cdpPort), SharedHostEnabled: true, rows: map[string]*session{}, hosts: map[string]*sharedHost{}, jumpLocks: map[string]chan struct{}{}}
+	launcher := launch.New(a)
+	m.Mint = launcher.Mint
+	m.MintFresh = launcher.MintFresh
+	m.MintLaunch = launcher.MintLaunch
+	m.MintLoginBuffer = launcher.MintLoginBuffer
 	m.validate = func(ctx context.Context) error { return ValidateRuntime(ctx, p.Runtime) }
 	return m
 }
@@ -233,7 +247,15 @@ func (m *Manager) public(s *session) map[string]any {
 	if active == "" {
 		active = s.appid
 	}
-	return map[string]any{"session_id": s.id, "appid": s.appid, "active_appid": active, "jumped": active != "" && active != s.appid, "preload_slot": s.preloadSlot, "host_connected": s.hostConnected, "login_ok": s.loginOK, "app_start_seen": s.appStartSeen, "setup_seen": s.setupSeen, "cdp_ok": s.cdpOK, "ready_failure": s.readyFailReason, "state": state, "created_at": float64(s.created.UnixMilli()) / 1000, "seconds": s.seconds, "time_limit_enabled": s.seconds > 0, "hide_window": s.hide, "error": s.message, "login_confirmed": s.login, "launch_confirmed": s.launched, "debug_connected": s.debug && s.state == "running", "worker_started": s.started, "cleanup_verified": s.cleanup, "cleanup_state": cleanupState, "cdp_websocket": ws, "target_port": s.targetPort, "cdp_port": s.cdpPort, "profile_slot": s.profileSlot}
+	row := map[string]any{"session_id": s.id, "appid": s.appid, "active_appid": active, "jumped": active != "" && active != s.appid, "preload_slot": s.preloadSlot, "host_connected": s.hostConnected, "login_ok": s.loginOK, "app_start_seen": s.appStartSeen, "setup_seen": s.setupSeen, "cdp_ok": s.cdpOK, "ready_failure": s.readyFailReason, "state": state, "created_at": float64(s.created.UnixMilli()) / 1000, "seconds": s.seconds, "time_limit_enabled": s.seconds > 0, "hide_window": s.hide, "error": s.message, "login_confirmed": s.login, "launch_confirmed": s.launched, "debug_connected": s.debug && s.state == "running", "worker_started": s.started, "cleanup_verified": s.cleanup, "cleanup_state": cleanupState, "cdp_websocket": ws, "target_port": s.targetPort, "cdp_port": s.cdpPort, "profile_slot": s.profileSlot}
+	if s.host != nil {
+		row["shared_host"] = true
+		row["host_id"] = s.host.id
+		if s.accountKey != "" {
+			row["account_key"] = s.accountKey
+		}
+	}
+	return row
 }
 func (m *Manager) Sessions() []map[string]any {
 	m.mu.Lock()
@@ -293,6 +315,9 @@ func (m *Manager) Launch(ctx context.Context, id, entry string, seconds int, hid
 	hidden, _ := values["hide_miniapp_window"].(bool)
 	if hide != nil {
 		hidden = *hide
+	}
+	if m.SharedHostEnabled && !m.fixture {
+		return m.launchShared(ctx, id, entry, seconds, hidden)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -354,6 +379,11 @@ func (m *Manager) allocateSlotLocked(ctx context.Context) (int, string, func(), 
 	for _, r := range m.rows {
 		if holdsResources(r) {
 			used[r.profileSlot] = true
+		}
+	}
+	for _, h := range m.hosts {
+		if h != nil && !h.terminated {
+			used[h.profileSlot] = true
 		}
 	}
 	for slot := 0; slot < maxConcurrentSessions; slot++ {
@@ -970,17 +1000,21 @@ func (m *Manager) event(s *session, event string, payload map[string]any) {
 		s.debug = true
 		m.signalReady(s)
 		m.notifyReadyLocked(s)
-		if m.OnSetup != nil {
+		if m.OnSetupSession != nil || m.OnSetup != nil {
 			appid := s.activeAppid
 			if appid == "" {
 				appid = s.appid
 			}
-			callback := m.OnSetup
+			sid := s.id
 			setupCtx := s.ctx
 			if setupCtx == nil {
 				setupCtx = context.Background()
 			}
-			go callback(setupCtx, appid)
+			if cb := m.OnSetupSession; cb != nil {
+				go cb(setupCtx, sid, appid)
+			} else if cb := m.OnSetup; cb != nil {
+				go cb(setupCtx, appid)
+			}
 		}
 		if !s.probing {
 			s.probing = true
@@ -1572,12 +1606,35 @@ func (m *Manager) Close() {
 			}
 		}
 	}
+	hosts := []*sharedHost{}
+	for _, h := range m.hosts {
+		if h != nil && !h.terminated {
+			h.stopping = true
+			if h.cancel != nil {
+				h.cancel()
+			}
+			hosts = append(hosts, h)
+		}
+	}
 	m.mu.Unlock()
+	for _, h := range hosts {
+		h.requestShutdown()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), closeBudget)
 	defer cancel()
 	for _, s := range rows {
 		select {
 		case <-s.done:
+		case <-ctx.Done():
+			return
+		}
+	}
+	for _, h := range hosts {
+		if h.done == nil {
+			continue
+		}
+		select {
+		case <-h.done:
 		case <-ctx.Done():
 			return
 		}
