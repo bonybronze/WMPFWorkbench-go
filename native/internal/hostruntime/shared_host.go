@@ -1004,8 +1004,18 @@ func (m *Manager) hostEvent(h *sharedHost, event string, payload map[string]any)
 		appid, _ := payload["appid"].(string)
 		if s := m.resolveHostAppletLocked(h, appid); s != nil {
 			noteEventLocked(s, event, payload)
-			if payload["code"] == float64(0) {
-				s.launched = true
+			if code, ok := payload["code"].(float64); ok {
+				if code == 0 {
+					s.launched = true
+				} else if (int(code) == 101 || int(code) == 200) && !s.setupSeen && !s.cdpOK {
+					if int(code) == 101 {
+						h.loginOK = false
+						if m.hosts[h.accountKey] == h {
+							delete(m.hosts, h.accountKey)
+						}
+					}
+					m.failReady(s, "host_reset", fmt.Sprintf("host.applet_event code=%d", int(code)))
+				}
 			}
 		}
 	case "process.seen":
@@ -1096,6 +1106,22 @@ func (m *Manager) hostEvent(h *sharedHost, event string, payload map[string]any)
 		case "host.EnsureConnected.timeout":
 			m.failHostAppletsLocked(h, "host_timeout", inner)
 		case "host.Reset":
+			wasLoggedIn := h.loginOK
+			if wasLoggedIn {
+				// After WeChatAppEx crashes and relaunches, the fresh browser
+				// process starts with ilink logged_in=0; evict this host so new
+				// launches do not reuse an unauthenticated browser, and fail
+				// any pending (not-yet-ready) applets immediately.
+				h.loginOK = false
+				if m.hosts[h.accountKey] == h {
+					delete(m.hosts, h.accountKey)
+				}
+				for _, s := range h.applets {
+					if !terminal(s) && !s.setupSeen && !s.cdpOK {
+						m.failReady(s, "host_reset", "共享宿主浏览器进程意外重置，登录态已失效")
+					}
+				}
+			}
 			if m.noteHostResetLocked(h) {
 				m.failHostAppletsLocked(h, "repeated_reset", fmt.Sprintf("count=%d", h.resetCount))
 			}

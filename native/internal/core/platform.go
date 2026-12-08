@@ -136,10 +136,9 @@ func (s *Service) syncPlatformSpoofAll(ctx context.Context, target string) int {
 	return synced
 }
 
-// syncAndroidMode mirrors the switch into the native hook flag and the miniapp
-// JS wrapper. Safe to call repeatedly: the hook polls the flag, and re-evaluating
-// the wrapper only replaces its target.
-func (s *Service) syncAndroidMode(ctx context.Context) {
+// syncAndroidFlag writes the configured android_mode to the native hook flag
+// file without injecting JS into unrelated already-running CDP sessions.
+func (s *Service) syncAndroidFlag() {
 	if s == nil {
 		return
 	}
@@ -147,9 +146,17 @@ func (s *Service) syncAndroidMode(ctx context.Context) {
 	if s.androidModeEnabled() {
 		value = "android"
 	}
-	if err := os.WriteFile(platformFlagPath(), []byte(value), 0600); err != nil {
+	_ = os.WriteFile(platformFlagPath(), []byte(value), 0600)
+}
+
+// syncAndroidMode mirrors the switch into the native hook flag and all active
+// miniapp JS wrappers. Safe to call repeatedly: the hook polls the flag, and
+// re-evaluating the wrapper only replaces its target.
+func (s *Service) syncAndroidMode(ctx context.Context) {
+	if s == nil {
 		return
 	}
+	s.syncAndroidFlag()
 	s.syncPlatformSpoofAll(ctx, platformTargetFromFlag())
 }
 

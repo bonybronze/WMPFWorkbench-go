@@ -78,7 +78,7 @@ func validSessionID(id string) bool {
 
 func recoverableReadyFailure(reason string) bool {
 	switch reason {
-	case "host_timeout", "repeated_reset", "bad_preload", "login_failed", "watchdog", "observer_failed":
+	case "host_timeout", "repeated_reset", "host_reset", "bad_preload", "login_failed", "watchdog", "observer_failed":
 		return true
 	default:
 		return false
@@ -811,9 +811,9 @@ func New(p app.Paths) *Service {
 	})
 	runtimeManager.OnSetupSession = func(ctx context.Context, sessionID, appid string) {
 		defer func() { _ = recover() }()
-		// Apply the android-mode switch before the wrapper is installed, so a
+		// Apply the android-mode flag before the wrapper is installed, so a
 		// fresh session starts on the value the GUI checkbox / config carries.
-		svc.syncAndroidMode(ctx)
+		svc.syncAndroidFlag()
 		if svc.Dynamic == nil {
 			return
 		}
@@ -828,6 +828,7 @@ func New(p app.Paths) *Service {
 			return
 		}
 		dyn := svc.Dynamic.WithCDP(conn)
+		_, _ = dyn.PlatformSpoofInstall(ctx, platformTargetFromFlag())
 		_, _ = dyn.UserscriptReloadFor(ctx, appid)
 		_, _ = dyn.CloudInstall(ctx)
 		_, _ = dyn.WxapiCapture(ctx, map[string]any{"request": true, "storage": true, "bridge": true})
@@ -1580,10 +1581,14 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		// when neither is present the persistent config value applies, whose
 		// product default is ON. Sync before the observer spawns so the native
 		// hook sees the right flag on its first poll.
-		if b, ok := args["android_mode"].(bool); ok && s.Config != nil {
-			_, _ = s.Config.Update(ctx, map[string]any{"android_mode": b})
+		if b, ok := args["android_mode"].(bool); ok {
+			if s.Config != nil {
+				_, _ = s.Config.Update(ctx, map[string]any{"android_mode": b})
+			}
+			s.syncAndroidMode(ctx)
+		} else {
+			s.syncAndroidFlag()
 		}
-		s.syncAndroidMode(ctx)
 		if twoHop {
 			// Always keep the temporary bridge applet hidden while jumping; once the
 			// target applet becomes active, finishTwoHopWindow restores the target
