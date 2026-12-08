@@ -52,10 +52,10 @@ struct Observer{
    // minimal native AppID hook. profile matching is the stable filter: relying
    // only on parent ownership loses grandchildren when child-added arrives
    // before their parent is recorded.
-   gint n=0;auto argv=frida_child_get_argv(c,&n);bool typed=false;
-   for(int i=0;i<n;i++){std::string a(argv[i]);if(a.rfind("--type=",0)==0){typed=true;break;}}
-   if(attach(pid,typed?(navHookSource.empty()?navSource:navHookSource):std::string())){
-    if(!typed&&!cfg.fixture){GError*gerr=nullptr;frida_session_enable_child_gating_sync(sessions[pid].session,nullptr,&gerr);if(gerr){std::string msg=gerr->message?gerr->message:"";g_error_free(gerr);log("child.gating_error",pid,"{\"error\":"+quote(msg)+"}");}}
+   gint n=0;auto argv=frida_child_get_argv(c,&n);bool typed=false,isRenderer=false;
+   for(int i=0;i<n;i++){std::string a(argv[i]);if(a.rfind("--type=",0)==0){typed=true;if(a=="--type=renderer")isRenderer=true;break;}}
+   if(!typed){
+    attach(pid,std::string());
    }
  }}GError*err=nullptr;frida_device_resume_sync(device,pid,nullptr,&err);if(err){g_error_free(err);log("child.resume_error",pid);}g_object_unref(c);}}
  void discover(){HANDLE snap=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);if(snap==INVALID_HANDLE_VALUE)return;PROCESSENTRY32W entry={sizeof(entry)};std::vector<std::pair<DWORD,DWORD>>all;if(Process32FirstW(snap,&entry))do{all.push_back({entry.th32ProcessID,entry.th32ParentProcessID});}while(Process32NextW(snap,&entry));CloseHandle(snap);for(size_t pass=0;pass<all.size();pass++){bool added=false;for(auto row:all)if(!owned.count(row.first)&&owned.count(row.second)&&alive(row.second)){if(remember(row.first))added=true;}if(!added)break;}}
