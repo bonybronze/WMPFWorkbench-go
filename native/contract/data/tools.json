@@ -2086,7 +2086,16 @@
         },
         "text": {
           "type": "string",
-          "description": "tap/input：按可见文本或 placeholder 匹配元素"
+          "description": "tap/input：按可见文本或 placeholder 匹配元素（默认精确优先，未精确命中时回退包含匹配）"
+        },
+        "match_mode": {
+          "type": "string",
+          "enum": [
+            "contains",
+            "exact"
+          ],
+          "default": "contains",
+          "description": "tap/input 按 text 匹配策略：contains（默认，精确优先再子串）或 exact（仅精确匹配）"
         },
         "selector": {
           "type": "string",

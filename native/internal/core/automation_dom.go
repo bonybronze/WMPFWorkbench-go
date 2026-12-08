@@ -210,7 +210,7 @@ func buildInspectH5UIJS(maxEls int) string {
 })()`, maxEls)
 }
 
-func (s *Service) inspectActiveUI(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, activeFrameName string, h5Contexts []cdp.ExecutionContext, maxEls int, includeHidden bool) (map[string]any, error) {
+func (s *Service) inspectActiveUI(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, activeFrameName, activeRoute string, activeWebviewID int, h5Contexts []cdp.ExecutionContext, maxEls int, includeHidden bool) (map[string]any, error) {
 	var raw struct {
 		OK           bool   `json:"ok"`
 		Error        string `json:"error"`
@@ -261,6 +261,8 @@ func (s *Service) inspectActiveUI(ctx context.Context, conn *cdp.Session, auto *
 		refs = append(refs, uiRef{
 			Ref:       refID,
 			FrameName: raw.FrameName,
+			Route:     activeRoute,
+			WebviewID: activeWebviewID,
 			PageGen:   nextGen,
 			Tag:       el.Tag,
 			Role:      el.Role,
@@ -384,10 +386,11 @@ func dispatchCDPMouseClick(ctx context.Context, conn *cdp.Session, x, y float64)
 	return err
 }
 
-func locateElementInActiveFrameJS(text, selector string, index int) string {
+func locateElementInActiveFrameJS(text, selector, matchMode string, index int) string {
 	return fmt.Sprintf(`(() => {
   const wantText = %s;
   const wantSel = %s;
+  const matchMode = %s;
   const wantIdx = %d;
 
   const appFrame = document.querySelector('iframe[name=appContext]');
@@ -401,6 +404,7 @@ func locateElementInActiveFrameJS(text, selector string, index int) string {
 
   const d = pf.contentDocument;
   const w = pf.contentWindow;
+  const interactiveTags = new Set(['wx-button','button','wx-navigator','a','wx-input','input','wx-textarea','textarea','wx-switch','wx-checkbox','wx-radio','wx-picker']);
   const matches = [];
   const walk = root => {
     if (!root) return;
@@ -410,44 +414,73 @@ func locateElementInActiveFrameJS(text, selector string, index int) string {
       let style;
       try { style = w.getComputedStyle(el); } catch (e) { continue; }
       if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.02) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 2 || r.height < 2) continue;
+      const tag = el.tagName.toLowerCase();
+      const interactive = interactiveTags.has(tag) || style.cursor === 'pointer' || el.getAttribute('role') === 'button' || typeof el.onclick === 'function';
       if (wantSel) {
-        try { if (el.matches(wantSel)) matches.push(el); } catch (e) {}
+        try { if (el.matches(wantSel)) matches.push({ el, exact: true, interactive, txt: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(), area: r.width * r.height }); } catch (e) {}
       } else if (wantText) {
         const txt = (el.innerText || el.textContent || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim();
-        if (txt && txt.includes(wantText)) matches.push(el);
+        if (!txt) continue;
+        const isExact = txt === wantText;
+        if (matchMode === 'exact') {
+          if (isExact) matches.push({ el, exact: true, interactive, txt, area: r.width * r.height });
+        } else if (isExact || txt.includes(wantText)) {
+          matches.push({ el, exact: isExact, interactive, txt, area: r.width * r.height });
+        }
       }
     }
   };
   walk(d.body);
-  if (matches.length === 0) return { ok: false, error: '未找到匹配元素' };
+  if (matches.length === 0) return { ok: false, error: matchMode === 'exact' ? '未找到精确匹配元素' : '未找到匹配元素' };
 
-  // Prefer the most specific (deepest / smallest area) visible match when searching by text
+  // Prioritize exact text match > interactive control > shorter text > smallest area.
   if (wantText && !wantSel && matches.length > 1) {
     matches.sort((a, b) => {
-      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-      return (ra.width * ra.height) - (rb.width * rb.height);
+      if (a.exact !== b.exact) return a.exact ? -1 : 1;
+      if (a.interactive !== b.interactive) return a.interactive ? -1 : 1;
+      if (a.txt.length !== b.txt.length) return a.txt.length - b.txt.length;
+      return a.area - b.area;
     });
   }
-  const el = matches[Math.min(Math.max(0, wantIdx), matches.length - 1)];
+  const picked = matches[Math.min(Math.max(0, wantIdx), matches.length - 1)];
+  const el = picked.el;
   try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) {}
   const fr = pf.getBoundingClientRect();
   const r = el.getBoundingClientRect();
   if (r.width < 2 || r.height < 2) return { ok: false, error: '匹配元素尺寸为空' };
+  const ambiguous = [];
+  if (wantText && !wantSel && !picked.exact && matches.length > 1) {
+    const seen = new Set();
+    for (const m of matches) {
+      const label = m.txt.slice(0, 48);
+      if (seen.has(label)) continue;
+      seen.add(label);
+      const mr = m.el.getBoundingClientRect();
+      ambiguous.push({ text: label, tag: m.el.tagName.toLowerCase(), rect: { x: Math.round(mr.left), y: Math.round(mr.top), w: Math.round(mr.width), h: Math.round(mr.height) } });
+      if (ambiguous.length >= 3) break;
+    }
+  }
   return {
     ok: true,
     tag: el.tagName.toLowerCase(),
-    text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+    text: picked.txt.slice(0, 60),
+    match_type: picked.exact ? 'exact' : 'contains',
+    matched_count: matches.length,
+    ambiguous_candidates: ambiguous,
     x: fr.left + r.left + r.width / 2,
     y: fr.top + r.top + r.height / 2,
     rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
   };
-})()`, jsString(text), jsString(selector), index)
+})()`, jsString(text), jsString(selector), jsString(matchMode), index)
 }
 
-func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, _ string, args map[string]any) (map[string]any, error) {
+func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, beforeSnap causalSnap, args map[string]any) (map[string]any, error) {
 	ref := strings.TrimSpace(str(args, "ref"))
 	text := strings.TrimSpace(str(args, "text"))
 	selector := strings.TrimSpace(str(args, "selector"))
+	matchMode := strings.ToLower(strings.TrimSpace(str(args, "match_mode")))
 	index := integer(args, "index")
 
 	if ref == "" && text == "" && selector == "" {
@@ -461,6 +494,16 @@ func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAu
 		}
 		if r.PageGen != curGen {
 			return map[string]any{"ok": false, "code": "stale_ref", "error": "元素引用已过期，请先重新调用 applet.inspect(depth='ui')"}, nil
+		}
+		if !r.IsH5 && ((r.Route != "" && beforeSnap.Route != "" && r.Route != beforeSnap.Route) ||
+			(r.WebviewID > 0 && beforeSnap.WebviewID > 0 && r.WebviewID != beforeSnap.WebviewID)) {
+			return map[string]any{
+				"ok":            false,
+				"code":          "stale_ref",
+				"ref_route":     r.Route,
+				"current_route": beforeSnap.Route,
+				"error":         fmt.Sprintf("元素引用 %s 属于页面 %s，当前已切换至 %s，请重新调用 applet.inspect(depth='ui')", ref, r.Route, beforeSnap.Route),
+			}, nil
 		}
 		if r.IsH5 && r.ContextID > 0 {
 			expr := fmt.Sprintf(`(() => {
@@ -490,15 +533,18 @@ func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAu
 	}
 
 	var loc struct {
-		OK    bool           `json:"ok"`
-		Error string         `json:"error"`
-		Tag   string         `json:"tag"`
-		Text  string         `json:"text"`
-		X     float64        `json:"x"`
-		Y     float64        `json:"y"`
-		Rect  map[string]any `json:"rect"`
+		OK                  bool             `json:"ok"`
+		Error               string           `json:"error"`
+		Tag                 string           `json:"tag"`
+		Text                string           `json:"text"`
+		MatchType           string           `json:"match_type"`
+		MatchedCount        int              `json:"matched_count"`
+		AmbiguousCandidates []map[string]any `json:"ambiguous_candidates"`
+		X                   float64          `json:"x"`
+		Y                   float64          `json:"y"`
+		Rect                map[string]any   `json:"rect"`
 	}
-	if err := evalJSON(ctx, conn, 0, locateElementInActiveFrameJS(text, selector, index), false, &loc); err != nil {
+	if err := evalJSON(ctx, conn, 0, locateElementInActiveFrameJS(text, selector, matchMode, index), false, &loc); err != nil {
 		return nil, err
 	}
 	if !loc.OK {
@@ -507,16 +553,22 @@ func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAu
 	if err := dispatchCDPMouseClick(ctx, conn, loc.X, loc.Y); err != nil {
 		return nil, err
 	}
-	return map[string]any{
-		"ok":    true,
-		"tag":   loc.Tag,
-		"text":  loc.Text,
-		"point": map[string]any{"x": math.Round(loc.X), "y": math.Round(loc.Y)},
-		"rect":  loc.Rect,
-	}, nil
+	res := map[string]any{
+		"ok":            true,
+		"tag":           loc.Tag,
+		"text":          loc.Text,
+		"match_type":    loc.MatchType,
+		"matched_count": loc.MatchedCount,
+		"point":         map[string]any{"x": math.Round(loc.X), "y": math.Round(loc.Y)},
+		"rect":          loc.Rect,
+	}
+	if len(loc.AmbiguousCandidates) > 0 {
+		res["ambiguous_candidates"] = loc.AmbiguousCandidates
+	}
+	return res, nil
 }
 
-func (s *Service) actInput(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, _ string, args map[string]any) (map[string]any, error) {
+func (s *Service) actInput(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, beforeSnap causalSnap, args map[string]any) (map[string]any, error) {
 	value, hasVal := args["value"].(string)
 	if !hasVal {
 		return map[string]any{"ok": false, "error": "input 需要 value 字符串"}, nil
@@ -528,7 +580,7 @@ func (s *Service) actInput(ctx context.Context, conn *cdp.Session, auto *Session
 	submit := boolean(args, "submit")
 
 	// Locate and click the input element to give it native focus.
-	tapRes, err := s.actTap(ctx, conn, auto, "", args)
+	tapRes, err := s.actTap(ctx, conn, auto, beforeSnap, args)
 	if err != nil {
 		return nil, err
 	}

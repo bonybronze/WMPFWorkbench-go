@@ -1,9 +1,14 @@
 package core
 
 import (
+	"context"
 	"image"
 	"image/color"
+	"path/filepath"
 	"testing"
+	"time"
+
+	"wmpfworkbench/internal/netdb"
 )
 
 func TestIsNoiseRequestFiltersStaticAndTelemetry(t *testing.T) {
@@ -11,6 +16,8 @@ func TestIsNoiseRequestFiltersStaticAndTelemetry(t *testing.T) {
 		{"https://cdn.example.com/banner.png", "Image"},
 		{"https://cdn.example.com/app.woff2", "Font"},
 		{"https://badjs.weixinbridge.com/report", "XHR"},
+		{"https://api.datanexus.qq.com/report", "XHR"},
+		{"https://aegis.qq.com/collect", "XHR"},
 		{"https://servicewechat.com/wx123/1/page-frame.html", "Document"},
 		{"https://wx.qlogo.cn/mmhead/abc", "Image"},
 	}
@@ -101,5 +108,88 @@ func TestComputeImageStatsAndDownscale(t *testing.T) {
 	scaled, scale := downscaleRGBA(patterned, 200)
 	if scaled.Bounds().Dx() != 200 || scaled.Bounds().Dy() != 400 || scale != 0.5 {
 		t.Fatalf("unexpected downscale: %v scale=%v", scaled.Bounds(), scale)
+	}
+}
+
+func TestActTapRejectsStaleRouteRef(t *testing.T) {
+	svc := &Service{automations: map[string]*SessionAutomation{}}
+	auto := svc.automationFor("ws://127.0.0.1:62000", nil)
+	auto.setRefs(1, []uiRef{{
+		Ref:       "@e11",
+		Route:     "pages/index/index",
+		WebviewID: 10,
+		PageGen:   1,
+		Text:      "文案提取",
+	}})
+	res, err := svc.actTap(context.Background(), nil, auto, causalSnap{
+		Route:     "pages/md5/videoeditor",
+		WebviewID: 11,
+	}, map[string]any{"ref": "@e11"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res["ok"] != false || res["code"] != "stale_ref" {
+		t.Fatalf("expected stale_ref on route mismatch, got %+v", res)
+	}
+}
+
+func TestNetworkOfflineQueryAndCaseInsensitiveType(t *testing.T) {
+	dir := t.TempDir()
+	store, err := netdb.Open(filepath.Join(dir, "network.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	now := time.Now().UnixMilli()
+	store.Enqueue(&netdb.Record{
+		RequestID:    "req-1",
+		SessionID:    "sess-b",
+		AppID:        "wx141bfb9b73c970a9",
+		URL:          "https://shu.easygame2021.com/sync_xcx",
+		Method:       "POST",
+		ResourceType: "XHR",
+		Status:       200,
+		StartedMS:    now,
+	})
+	store.Enqueue(&netdb.Record{
+		RequestID:    "req-2",
+		SessionID:    "sess-b",
+		AppID:        "wx141bfb9b73c970a9",
+		URL:          "https://api.datanexus.qq.com/report",
+		Method:       "POST",
+		ResourceType: "XHR",
+		Status:       200,
+		StartedMS:    now + 10,
+	})
+	store.Flush(2 * time.Second)
+
+	svc := &Service{netDB: store, network: newNetworkTool()}
+	// Offline query (conn == nil) with lowercase type="xhr" must succeed against persisted DB.
+	res, err := svc.network.Call(context.Background(), svc, map[string]any{
+		"action":     "list",
+		"session_id": "sess-b",
+		"type":       "xhr",
+		"limit":      20,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := res.(map[string]any)
+	if m["ok"] != true || m["total"] != 2 {
+		t.Fatalf("expected 2 offline xhr items, got %+v", m)
+	}
+	// Verify items key is populated (which collectCausalEvents reads).
+	items, ok := m["items"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("expected items slice len 2, got %+v", m["items"])
+	}
+	// Offline query without session_id/appid still returns not_connected.
+	res2, err := svc.network.Call(context.Background(), svc, map[string]any{"action": "list"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.(map[string]any)["code"] != "not_connected" {
+		t.Fatalf("expected not_connected without target, got %+v", res2)
 	}
 }

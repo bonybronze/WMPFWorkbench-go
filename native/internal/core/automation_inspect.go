@@ -113,6 +113,21 @@ func buildInspectCoreJS(depth string, includeStorage bool) string {
     } catch (e) {}
   } else if (cfg.renderer === 'skyline') {
     rendererType = 'skyline';
+  } else {
+    const hasGameGlobal = Boolean(
+      (aw && (aw.GameGlobal || aw.__wxGameGlobal || (aw.wx && typeof aw.wx.createCanvas === 'function' && !aw.getCurrentPages))) ||
+      window.GameGlobal || window.__wxGameGlobal
+    );
+    const topCanvases = Array.from(document.querySelectorAll('canvas'));
+    const hasBigTopCanvas = topCanvases.some(c => {
+      try { const r = c.getBoundingClientRect(); return r.width * r.height > 100000; } catch (e) { return false; }
+    });
+    if (hasGameGlobal || (!appFrame && pages.length === 0)) {
+      rendererType = 'minigame';
+      if (framework === 'unknown') framework = 'minigame';
+    } else if (hasBigTopCanvas && pages.length === 0) {
+      rendererType = 'canvas';
+    }
   }
 
   let storage = null;
@@ -143,6 +158,7 @@ func buildInspectCoreJS(depth string, includeStorage bool) string {
     renderer_type: rendererType,
     framework: framework,
     active_frame_name: activeFrame ? activeFrame.name : '',
+    dialog_hook_ready: Boolean(dlg && dlg.installed),
     page_stack: pageStack,
     active_page: {
       route: top ? (top.route || top.__route__ || '') : '',
@@ -253,10 +269,32 @@ func (s *Service) appletInspect(ctx context.Context, args map[string]any) (any, 
 		out["window_hwnd"] = winHWND
 	}
 	for k, v := range coreInfo {
-		if k == "storage" && v == nil {
+		if (k == "storage" && v == nil) || k == "dialog_hook_ready" {
 			continue
 		}
 		out[k] = v
+	}
+
+	rendererType := str(coreInfo, "renderer_type")
+	dialogHookReady, _ := coreInfo["dialog_hook_ready"].(bool)
+	domUI := rendererType == "webview" || rendererType == "webview-h5"
+	recFlow := "inspect(ui)+tap/input"
+	if !domUI {
+		recFlow = "screenshot(window)+tap_xy"
+	}
+	out["capabilities"] = map[string]any{
+		"dom_ui":            domUI,
+		"dialog_hook":       dialogHookReady,
+		"screenshot_window": winHWND > 0,
+		"tap_xy":            true,
+		"recommended_flow":  recFlow,
+	}
+
+	activeRoute := ""
+	activeWebviewID := 0
+	if ap, ok := coreInfo["active_page"].(map[string]any); ok {
+		activeRoute = str(ap, "route")
+		activeWebviewID = integer(ap, "webview_id")
 	}
 
 	if depth == "ui" || depth == "full" {
@@ -268,9 +306,12 @@ func (s *Service) appletInspect(ctx context.Context, args map[string]any) (any, 
 			maxEls = 150
 		}
 		includeHidden := boolean(args, "include_hidden_elements")
-		uiRes, err := s.inspectActiveUI(ctx, conn, auto, str(coreInfo, "active_frame_name"), h5Contexts, maxEls, includeHidden)
+		uiRes, err := s.inspectActiveUI(ctx, conn, auto, str(coreInfo, "active_frame_name"), activeRoute, activeWebviewID, h5Contexts, maxEls, includeHidden)
 		if err != nil {
 			out["ui_error"] = err.Error()
+			if !domUI {
+				out["ui_hint"] = "当前目标为小游戏/Canvas 渲染，无 WXML DOM 树；请改用 applet.screenshot(mode='window') + applet.act(action='tap_xy', coord_space='window')"
+			}
 		} else {
 			out["ui"] = uiRes
 		}

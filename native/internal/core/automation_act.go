@@ -44,7 +44,11 @@ func (s *Service) collectCausalEvents(ctx context.Context, conn *cdp.Session, ws
 		})
 		if err == nil {
 			if m, ok := res.(map[string]any); ok {
-				if rows, ok := m["requests"].([]any); ok {
+				rows, ok := m["items"].([]any)
+				if !ok {
+					rows, _ = m["requests"].([]any)
+				}
+				if len(rows) > 0 {
 					for _, raw := range rows {
 						row, ok := raw.(map[string]any)
 						if !ok {
@@ -171,8 +175,9 @@ func (s *Service) collectCausalEvents(ctx context.Context, conn *cdp.Session, ws
 	return trace, reqIDs, dialogSummaries
 }
 
-func (s *Service) waitForActionCondition(ctx context.Context, conn *cdp.Session, ws, sid string, beforeMS int64, before causalSnap, waitArgs map[string]any) {
+func (s *Service) waitForActionCondition(ctx context.Context, conn *cdp.Session, ws, sid, action string, beforeMS int64, before causalSnap, waitArgs map[string]any) {
 	idleMS := 300
+	explicitIdle := false
 	timeoutMS := 8000
 	routeChange := false
 	urlContains := ""
@@ -182,6 +187,7 @@ func (s *Service) waitForActionCondition(ctx context.Context, conn *cdp.Session,
 	if waitArgs != nil {
 		if v := integer(waitArgs, "idle_ms"); v > 0 {
 			idleMS = v
+			explicitIdle = true
 		}
 		if v := integer(waitArgs, "timeout_ms"); v > 0 {
 			timeoutMS = v
@@ -205,6 +211,21 @@ func (s *Service) waitForActionCondition(ctx context.Context, conn *cdp.Session,
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
+			return
+		}
+		// For actions that commonly trigger async wx.navigateTo / page transitions,
+		// do one brief extra settle check when the route hasn't changed yet so
+		// causal_trace.route.after captures typical 350-600ms transitions.
+		if !explicitIdle && (action == "tap" || action == "tap_xy" || action == "navigate" || action == "back") {
+			cur := captureCausalSnap(ctx, conn)
+			if cur.Route == before.Route && cur.PageCount == before.PageCount {
+				extra := time.NewTimer(250 * time.Millisecond)
+				select {
+				case <-extra.C:
+				case <-ctx.Done():
+					extra.Stop()
+				}
+			}
 		}
 		return
 	}
@@ -231,7 +252,11 @@ func (s *Service) waitForActionCondition(ctx context.Context, conn *cdp.Session,
 					"limit":        5,
 				}); err == nil {
 					if m, ok := res.(map[string]any); ok {
-						if rows, ok := m["requests"].([]any); ok && len(rows) > 0 {
+						rows, ok := m["items"].([]any)
+						if !ok {
+							rows, _ = m["requests"].([]any)
+						}
+						if len(rows) > 0 {
 							found = true
 						}
 					}
@@ -443,7 +468,7 @@ func (s *Service) appletAct(ctx context.Context, args map[string]any) (any, erro
   const f = document.querySelector('iframe[name=appContext]');
   const aw = (f && f.contentWindow) || window;
   const st = aw && aw.__wmpfAutoDialog;
-  if (!st) return {ok:false, error:'dialog hook unavailable'};
+  if (!st) return {ok:false, code:'capability_unavailable', error:'dialog hook unavailable (小游戏/无 appContext 目标不支持 wx 弹窗 Hook，可直接用 applet.screenshot(mode="window") + tap_xy 处理可见弹窗)'};
   Object.assign(st.policy, %s);
   return {ok:true, policy:st.policy};
 })()`, marshalArgJSON(updates))
@@ -515,10 +540,10 @@ func (s *Service) appletAct(ctx context.Context, args map[string]any) (any, erro
 		detail = map[string]any{"ok": true, "waited": true}
 
 	case "tap":
-		detail, actErr = s.actTap(ctx, conn, auto, sid, args)
+		detail, actErr = s.actTap(ctx, conn, auto, beforeSnap, args)
 
 	case "input":
-		detail, actErr = s.actInput(ctx, conn, auto, sid, args)
+		detail, actErr = s.actInput(ctx, conn, auto, beforeSnap, args)
 
 	case "scroll":
 		detail, actErr = s.actScroll(ctx, conn, auto, args)
@@ -542,7 +567,7 @@ func (s *Service) appletAct(ctx context.Context, args map[string]any) (any, erro
 
 	waitArgs, _ := args["wait_for"].(map[string]any)
 	if ok && action != "set_dialog_policy" && action != "mock_location" && action != "clear_storage" {
-		s.waitForActionCondition(ctx, conn, ws, sid, beforeMS, beforeSnap, waitArgs)
+		s.waitForActionCondition(ctx, conn, ws, sid, action, beforeMS, beforeSnap, waitArgs)
 	}
 
 	includeNoise := boolean(args, "include_noise")

@@ -2,6 +2,7 @@ package hostruntime
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -761,6 +762,8 @@ func (m *Manager) runSharedHostWorker(h *sharedHost, firstSession *session, firs
 		hostErr = err
 		return
 	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &cappedWriter{buf: &stderrBuf, max: 16 << 10}
 	cmd.Stdout = stdoutW
 	owned, err := process.Start(cmd)
 	_ = stdoutW.Close()
@@ -775,6 +778,8 @@ func (m *Manager) runSharedHostWorker(h *sharedHost, firstSession *session, firs
 		owned.Stop(closeCtx)
 	}()
 
+	var rawOutBuf bytes.Buffer
+	rawOutW := &cappedWriter{buf: &rawOutBuf, max: 4 << 10}
 	scanned := make(chan struct{})
 	go func() {
 		defer close(scanned)
@@ -782,12 +787,13 @@ func (m *Manager) runSharedHostWorker(h *sharedHost, firstSession *session, firs
 		scanner := bufio.NewScanner(stdoutR)
 		scanner.Buffer(make([]byte, 4096), 2<<20)
 		for scanner.Scan() {
+			line := scanner.Bytes()
 			var r struct {
 				Event   string         `json:"event"`
 				PID     int            `json:"pid"`
 				Payload map[string]any `json:"payload"`
 			}
-			if json.Unmarshal(scanner.Bytes(), &r) == nil {
+			if json.Unmarshal(line, &r) == nil {
 				if r.PID > 0 {
 					if r.Payload == nil {
 						r.Payload = map[string]any{}
@@ -795,6 +801,9 @@ func (m *Manager) runSharedHostWorker(h *sharedHost, firstSession *session, firs
 					r.Payload["pid"] = r.PID
 				}
 				m.hostEvent(h, r.Event, r.Payload)
+			} else if len(bytes.TrimSpace(line)) > 0 {
+				_, _ = rawOutW.Write(line)
+				_, _ = rawOutW.Write([]byte{'\n'})
 			}
 		}
 		if serr := scanner.Err(); serr != nil {
@@ -810,6 +819,15 @@ func (m *Manager) runSharedHostWorker(h *sharedHost, firstSession *session, firs
 	select {
 	case <-owned.Done():
 		hostErr = owned.Err()
+		<-scanned
+		stderrText := strings.TrimSpace(stderrBuf.String())
+		rawOutText := strings.TrimSpace(rawOutBuf.String())
+		if stderrText != "" {
+			_ = os.WriteFile(filepath.Join(h.obsDir, "worker-stderr.log"), []byte(stderrText+"\n"), 0600)
+		}
+		if hostErr != nil {
+			hostErr = diagnoseWorkerExit(hostErr, stderrText, rawOutText, h.obsDir)
+		}
 	case <-h.ctx.Done():
 		_ = os.WriteFile(h.stopFile, nil, 0600)
 		select {
@@ -1412,4 +1430,62 @@ func (m *Manager) CloseAppletOnHost(sessionID, appid string) (bool, error) {
 
 	reqID := fmt.Sprintf("close-%s-%d", sessionID[:min(8, len(sessionID))], seq)
 	return true, writeHostCommand(cmdDir, seq, reqID, "CLOSE", reqID, appid)
+}
+
+type cappedWriter struct {
+	mu  sync.Mutex
+	buf *bytes.Buffer
+	max int
+}
+
+func (w *cappedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if rem := w.max - w.buf.Len(); rem > 0 {
+		if len(p) > rem {
+			w.buf.Write(p[:rem])
+		} else {
+			w.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func tailText(s string, maxChars int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxChars {
+		return s
+	}
+	return "..." + s[len(s)-maxChars:]
+}
+
+func diagnoseWorkerExit(err error, stderrText, rawOutText, obsDir string) error {
+	if err == nil {
+		return nil
+	}
+	var parts []string
+	var exitErr *exec.ExitError
+	exitCode := -1
+	if errors.As(err, &exitErr) {
+		exitCode = exitErr.ExitCode()
+	}
+	if exitCode == 5 {
+		if sb := detectExternalSandbox(); sb != "" {
+			parts = append(parts, fmt.Sprintf("检测到外部沙箱注入(%s)以 ERROR_ACCESS_DENIED(5) 拦截了观测进程；请先在沙箱外启动桌面 GUI 或 wmpf-gui.exe -mcp http，再由 stdio 自动代理连接", sb))
+		} else {
+			parts = append(parts, "Windows ERROR_ACCESS_DENIED(5)，常见于外部沙箱/安全软件拦截了观测进程或 JobObject")
+		}
+	}
+	if stderrText != "" {
+		parts = append(parts, "stderr="+tailText(stderrText, 400))
+	} else if rawOutText != "" {
+		parts = append(parts, "stdout="+tailText(rawOutText, 300))
+	}
+	if obsDir != "" {
+		parts = append(parts, "observation_dir="+obsDir)
+	}
+	if len(parts) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w (%s)", err, strings.Join(parts, "; "))
 }

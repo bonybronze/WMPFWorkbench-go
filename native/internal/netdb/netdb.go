@@ -610,7 +610,7 @@ func (s *Store) List(ctx context.Context, q Query) ([]Record, int, error) {
 		args = append(args, strings.ToUpper(q.Method))
 	}
 	if q.Type != "" {
-		where = append(where, "resource_type = ?")
+		where = append(where, "LOWER(resource_type) = LOWER(?)")
 		args = append(args, q.Type)
 	}
 	if q.BodyKind != "" {

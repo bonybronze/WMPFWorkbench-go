@@ -19,6 +19,7 @@ import (
 type uiRef struct {
 	Ref       string  `json:"ref"`
 	FrameName string  `json:"frame_name"`
+	Route     string  `json:"route,omitempty"`
 	ContextID int     `json:"context_id,omitempty"`
 	IsH5      bool    `json:"is_h5,omitempty"`
 	WebviewID int     `json:"webview_id,omitempty"`
@@ -207,6 +208,15 @@ var staticNoiseExts = map[string]bool{
 var analyticsNoiseHosts = []string{
 	"badjs.weixinbridge.com",
 	"report.weixin.qq.com",
+	"api.datanexus.qq.com",
+	"aegis.qq.com",
+	"beacon.qq.com",
+	"h.trace.qq.com",
+	"pingjs.qq.com",
+	"tcss.qq.com",
+	"oth.eve.mdt.qq.com",
+	"dp3.qq.com",
+	"log.tbs.qq.com",
 	"h5.analytics.126.net",
 	"hm.baidu.com",
 	"mmstat.com",

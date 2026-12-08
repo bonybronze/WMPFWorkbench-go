@@ -121,32 +121,52 @@ func (n *NetworkTool) ensureEnabled(ctx context.Context, svc *Service) error {
 }
 
 func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]any) (any, error) {
-	conn := n.connOf(svc)
-	if conn == nil {
-		return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
+	action := strings.TrimSpace(str(args, "action"))
+	if action == "" {
+		action = "list"
 	}
 	store := svc.networkStore()
 	if store == nil {
 		return map[string]any{"ok": false, "error": "网络数据库未初始化"}, nil
 	}
-	n.resetFor(conn)
-	n.mu.Lock()
-	ws := n.boundWS
-	n.mu.Unlock()
-	sess, appid := svc.launchForWS(ws)
-	if ws == "" {
-		sess, appid = svc.activeLaunch()
-	}
-	n.mu.Lock()
-	n.session, n.appid = sess, appid
-	n.mu.Unlock()
-	n.bodyOnce.Do(func() { go n.bodyWorker(svc, store) })
-	if err := n.ensureEnabled(ctx, svc); err != nil {
-		return map[string]any{"ok": false, "error": "Network.enable 失败: " + err.Error()}, nil
-	}
-	action := strings.TrimSpace(str(args, "action"))
-	if action == "" {
-		action = "list"
+	conn := n.connOf(svc)
+	if conn == nil {
+		// Allow offline read/manage queries against persisted network.db when the
+		// caller targets a specific session_id, appid, request_id, diff, or clear.
+		hasTarget := strings.TrimSpace(str(args, "session_id")) != "" ||
+			strings.TrimSpace(str(args, "appid")) != "" ||
+			strings.TrimSpace(str(args, "request_id")) != "" ||
+			boolArg(args, "all")
+		switch action {
+		case "list", "search":
+			if !hasTarget {
+				return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect（或传 session_id/appid 查询历史抓包）"}, nil
+			}
+		case "get", "body", "delete", "clear":
+			if !hasTarget {
+				return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
+			}
+		case "diff":
+			// diff compares persisted request IDs directly in SQLite.
+		default:
+			return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
+		}
+	} else {
+		n.resetFor(conn)
+		n.mu.Lock()
+		ws := n.boundWS
+		n.mu.Unlock()
+		sess, appid := svc.launchForWS(ws)
+		if ws == "" {
+			sess, appid = svc.activeLaunch()
+		}
+		n.mu.Lock()
+		n.session, n.appid = sess, appid
+		n.mu.Unlock()
+		n.bodyOnce.Do(func() { go n.bodyWorker(svc, store) })
+		if err := n.ensureEnabled(ctx, svc); err != nil {
+			return map[string]any{"ok": false, "error": "Network.enable 失败: " + err.Error()}, nil
+		}
 	}
 	switch action {
 	case "list":
@@ -352,15 +372,15 @@ func (n *NetworkTool) applyLocked(ev map[string]any, session, appid string) *net
 
 func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.Store, args map[string]any) (any, error) {
 	curSession, curAppID := n.activeContext()
-	session := str(args, "session_id")
-	if session == "" {
-		session = curSession
+	session := strings.TrimSpace(str(args, "session_id"))
+	appid := strings.TrimSpace(str(args, "appid"))
+	if conn != nil {
+		if session == "" && appid == "" {
+			session = curSession
+			appid = curAppID
+		}
+		n.collect(ctx, conn, store, curSession)
 	}
-	appid := str(args, "appid")
-	if appid == "" {
-		appid = curAppID
-	}
-	n.collect(ctx, conn, store, session)
 	// Writes are batched; wait for the queue to drain so a just-captured
 	// request is visible in this same call.
 	store.Flush(2 * time.Second)

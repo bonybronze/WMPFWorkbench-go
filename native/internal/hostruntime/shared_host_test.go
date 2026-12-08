@@ -3,6 +3,7 @@ package hostruntime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sort"
@@ -405,4 +406,12 @@ func TestSharedHostLogoutCascadesToAllApplets(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("expected both applets to transition to error on ilink logout, got %+v", m.Sessions())
+}
+
+func TestDiagnoseWorkerExitIncludesStderrAndObsDir(t *testing.T) {
+	got := diagnoseWorkerExit(errors.New("exit status 1"), "frida init failed\n", "", `C:\tmp\obs`)
+	msg := got.Error()
+	if !strings.Contains(msg, "stderr=frida init failed") || !strings.Contains(msg, `observation_dir=C:\tmp\obs`) {
+		t.Fatalf("unexpected diagnosed error: %s", msg)
+	}
 }
