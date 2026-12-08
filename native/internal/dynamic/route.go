@@ -117,18 +117,21 @@ func (m *Manager) RouteNavigate(ctx context.Context, args map[string]any) (any, 
 	if method != "" {
 		methods = []string{method}
 	}
-	expr := fmt.Sprintf(`(() => { window.__wmpfRouteNavigate=null; let wx=null; const visit=w=>{try{if(w&&w.wx)wx=w.wx;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!wx){window.__wmpfRouteNavigate={ok:false,error:'wx context not found'};return false;} const path=%s;const methods=%s;let i=0;const next=()=>{if(i>=methods.length){window.__wmpfRouteNavigate={ok:false,error:'all navigation methods failed'};return;}const m=methods[i++];try{const r=wx[m]({url:path,success:r=>window.__wmpfRouteNavigate={ok:true,method:m,result:r||null},fail:e=>{if(i<methods.length){next();}else{window.__wmpfRouteNavigate={ok:false,method:m,error:(e&&e.errMsg)||String(e)};}}});if(r&&r.catch)r.catch(next);}catch(e){next();}};next();return true; })()`, jsString(path), jsObject(methods))
+	reqID := newID("nav")
+	expr := fmt.Sprintf(`(() => { const id=%s; const map=window.__wmpfRouteNavigateResults||(window.__wmpfRouteNavigateResults={}); delete map[id]; let wx=null; const visit=w=>{try{if(w&&w.wx)wx=w.wx;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!wx){map[id]={ok:false,error:'wx context not found'};return false;} const path=%s;const methods=%s;let i=0;const next=()=>{if(i>=methods.length){map[id]={ok:false,error:'all navigation methods failed'};return;}const m=methods[i++];try{const r=wx[m]({url:path,success:r=>map[id]={ok:true,method:m,result:r||null},fail:e=>{if(i<methods.length){next();}else{map[id]={ok:false,method:m,error:(e&&e.errMsg)||String(e)};}}});if(r&&r.catch)r.catch(next);}catch(e){next();}};next();return true; })()`, jsString(reqID), jsString(path), jsObject(methods))
 	value, err := m.Eval(ctx, expr)
 	if err != nil || value != true {
 		return map[string]any{"submitted": false, "path": path, "methods": methods}, err
 	}
+	pollExpr := fmt.Sprintf(`(() => { const id=%s; const map=window.__wmpfRouteNavigateResults; if(!map||!(id in map))return null; const v=map[id]; delete map[id]; return v; })()`, jsString(reqID))
 	for i := 0; i < 40; i++ {
-		state, err := m.Eval(ctx, "window.__wmpfRouteNavigate || null")
+		state, err := m.Eval(ctx, pollExpr)
 		if err == nil && state != nil {
 			return map[string]any{"submitted": true, "path": path, "methods": methods, "navigation": state}, nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	_, _ = m.Eval(ctx, fmt.Sprintf(`(() => { if(window.__wmpfRouteNavigateResults) delete window.__wmpfRouteNavigateResults[%s]; })()`, jsString(reqID)))
 	return map[string]any{"submitted": true, "path": path, "methods": methods, "navigation": map[string]any{"ok": false, "error": "等待导航结果超时"}}, nil
 }
 

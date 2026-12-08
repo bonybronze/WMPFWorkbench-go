@@ -156,6 +156,12 @@
           "default": null,
           "title": "以安卓模式打开",
           "description": "与 GUI「搜索与打开」里的勾选框同一个开关：true 让小程序看到 platform=android（绕过手机端限制），false 保持 windows。省略时沿用已保存的配置；全新安装默认 true。传值会同时写回配置，后续不传也保持一致。"
+        },
+        "reuse_if_running": {
+          "type": "boolean",
+          "default": false,
+          "title": "复用已运行会话",
+          "description": "true 时，若该 appid 已在运行中则直接复用并返回现有 session_id（reused=true）且绑定当前 Agent 默认会话，而不报错"
         }
       },
       "required": [

@@ -118,21 +118,28 @@ func (s *Service) activeAppID() string {
 
 // appIDForArgs resolves the target appid from explicit appid, explicit
 // session_id (never silently falling back to another session when session_id is
-// explicitly given), or the currently selected/active session.
-func (s *Service) appIDForArgs(args map[string]any) string {
+// explicitly given), the calling MCP client's bound default session, or the
+// globally selected/active session.
+func (s *Service) appIDForArgs(ctx context.Context, args map[string]any) string {
 	if id := strings.TrimSpace(str(args, "appid")); id != "" {
 		return id
 	}
 	if sid := strings.TrimSpace(str(args, "session_id")); sid != "" {
 		return s.sessionActiveAppID(sid)
 	}
+	if clientSID := s.clientDefaultSessionID(ctx); clientSID != "" {
+		if id := s.sessionActiveAppID(clientSID); id != "" {
+			return id
+		}
+	}
 	return s.activeAppID()
 }
 
 // resolveRunningSessionID returns the target running session_id for tools that
 // accept an optional session_id, preferring explicit session_id, then the
-// currently selected CDP session, then the latest non-closed runtime session.
-func (s *Service) resolveRunningSessionID(args map[string]any) (string, map[string]any, error) {
+// calling MCP client's bound default session, then the globally selected CDP
+// session, then the latest non-closed runtime session.
+func (s *Service) resolveRunningSessionID(ctx context.Context, args map[string]any) (string, map[string]any, error) {
 	sid := strings.TrimSpace(str(args, "session_id"))
 	rows := s.Sessions()
 	if sid != "" {
@@ -149,6 +156,16 @@ func (s *Service) resolveRunningSessionID(args map[string]any) (string, map[stri
 			}
 		}
 		return sid, nil, errors.New("找不到此会话")
+	}
+	if clientSID := s.clientDefaultSessionID(ctx); clientSID != "" {
+		for _, row := range rows {
+			if str(row, "session_id") == clientSID {
+				state := str(row, "state")
+				if state != "closed" && state != "error" {
+					return clientSID, row, nil
+				}
+			}
+		}
 	}
 	if activeSID, _ := s.activeLaunch(); activeSID != "" && validSessionID(activeSID) {
 		for _, row := range rows {
@@ -402,6 +419,11 @@ func (s *Service) closeSessionResources(ctx context.Context, sid string) (any, e
 	var closingFetch *FetchTool
 	s.mu.Lock()
 	delete(s.twoHop, sid)
+	for cid, boundSID := range s.clientSessions {
+		if boundSID == sid {
+			delete(s.clientSessions, cid)
+		}
+	}
 	if closingWS != "" {
 		if s.networks != nil {
 			closingNet = s.networks[closingWS]
@@ -596,7 +618,7 @@ func (s *Service) scanRun(ctx context.Context, args map[string]any) (any, error)
 	root := strings.TrimSpace(str(args, "path"))
 	appid, version := "", ""
 	if root == "" {
-		appid = s.appIDForArgs(args)
+		appid = s.appIDForArgs(ctx, args)
 		if appid == "" {
 			return map[string]any{"ok": false, "reason": "当前没有打开的小程序，无法确定扫描目标"}, nil
 		}
@@ -710,6 +732,7 @@ type Service struct {
 	session          *cdp.Session
 	cdpPool          map[string]*cdp.Session
 	activeWS         string
+	clientSessions   map[string]string
 	// cdpUA caches the user-agent reported by each bridge so a reused
 	// connection can answer cdp_connect without another round-trip.
 	cdpUA map[string]any
@@ -1122,6 +1145,9 @@ func (s *Service) reusable(ctx context.Context, conn *cdp.Session) bool {
 func (s *Service) connAndWSForArgs(ctx context.Context, args map[string]any) (*cdp.Session, string) {
 	sid := strings.TrimSpace(str(args, "session_id"))
 	if sid == "" {
+		sid = s.clientDefaultSessionID(ctx)
+	}
+	if sid == "" {
 		s.mu.Lock()
 		conn, ws := s.session, s.activeWS
 		s.mu.Unlock()
@@ -1230,7 +1256,7 @@ func (s *Service) dynamicForArgs(ctx context.Context, args map[string]any) *dyna
 	if s.Dynamic == nil {
 		return nil
 	}
-	if strings.TrimSpace(str(args, "session_id")) == "" {
+	if strings.TrimSpace(str(args, "session_id")) == "" && s.clientDefaultSessionID(ctx) == "" {
 		return s.Dynamic
 	}
 	conn := s.connForArgs(ctx, args)
@@ -1414,7 +1440,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "index":
 		return s.index(ctx, args)
 	case "get_app_detail":
-		id := s.appIDForArgs(args)
+		id := s.appIDForArgs(ctx, args)
 		if id == "" {
 			return nil, errors.New("appid 为空且当前没有活动会话")
 		}
@@ -1447,7 +1473,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		return map[string]any{"appid": id, "display_appid": id, "listing_state": listing.State, "listing_reason": listing.Reason, "listed": listing.Listed, "launch_mode_hint": map[bool]string{true: "direct", false: "two_hop"}[listing.Listed], "package_source": packageSource, "indexed": indexed, "packages": pk, "package_bytes": total, "packages_all_encrypted": all, "plaintext_file_count": pt.PlaintextFiles, "base_library": libs}, nil
 	case "extract_api_surface":
-		id := s.appIDForArgs(args)
+		id := s.appIDForArgs(ctx, args)
 		listing, _ := s.listingState(ctx, id)
 		row, err := source.API(ctx, s.Paths, id, integer(args, "limit"), integer(args, "offset"))
 		if row == nil {
@@ -1459,7 +1485,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "decrypt_wxapkg":
 		switch str(args, "action") {
 		case "start":
-			id := s.appIDForArgs(args)
+			id := s.appIDForArgs(ctx, args)
 			return s.Jobs.Start(wxapkg.Options{AppID: id, OutDir: str(args, "out_dir"), Version: str(args, "version"), Source: str(args, "source"), Restore: boolean(args, "restore"), Pretty: boolean(args, "pretty"), Timeout: integer(args, "timeout")}), nil
 		case "status":
 			return s.Jobs.Status(str(args, "task_id")), nil
@@ -1536,6 +1562,38 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		if s.Runtime == nil {
 			return map[string]any{"ok": false, "grade": "blocked", "reason": "原生观测 worker 尚未接入，默认启动入口仍为已验收旧版"}, nil
+		}
+		if boolean(args, "reuse_if_running") {
+			for _, row := range s.Sessions() {
+				state := str(row, "state")
+				if state == "closed" || state == "error" || state == "stopping" {
+					continue
+				}
+				if str(row, "active_appid") == target || str(row, "appid") == target {
+					existingSID := str(row, "session_id")
+					if existingSID != "" {
+						s.bindClientSession(ctx, existingSID)
+						if waitReady, _ := args["wait_ready"].(bool); waitReady && state != "debug_ready" {
+							if ready, rerr := s.waitForReady(ctx, existingSID, false, false); rerr == nil {
+								if rm, ok := ready.(map[string]any); ok {
+									out := map[string]any{}
+									for k, v := range rm {
+										out[k] = v
+									}
+									out["reused"] = true
+									return out, nil
+								}
+							}
+						}
+						out := map[string]any{}
+						for k, v := range row {
+							out[k] = v
+						}
+						out["reused"] = true
+						return out, nil
+					}
+				}
+			}
 		}
 		listing, twoHop := s.launchListing(ctx, target)
 		if listing.State == "invalid" {
@@ -1622,8 +1680,11 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			}
 		}
 		result, err := launchOnce()
-		if err == nil && twoHop {
-			prepareTwoHopSession(sessionID(result))
+		if err == nil {
+			s.bindClientSession(ctx, sessionID(result))
+			if twoHop {
+				prepareTwoHopSession(sessionID(result))
+			}
 		}
 		waitReady, _ := args["wait_ready"].(bool)
 		if err != nil || (!waitReady && !twoHop) {
@@ -1717,6 +1778,9 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return withReason(result, err)
 		}
 		secondSID := sessionID(result)
+		if secondSID != "" {
+			s.bindClientSession(ctx, secondSID)
+		}
 		if twoHop && secondSID != "" {
 			prepareTwoHopSession(secondSID)
 		}
@@ -1747,7 +1811,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if !ok {
 			return nil, errors.New("hide 必须为布尔值")
 		}
-		sid, row, err := s.resolveRunningSessionID(args)
+		sid, row, err := s.resolveRunningSessionID(ctx, args)
 		if err != nil {
 			return map[string]any{"ok": false, "session_id": sid, "error": err.Error()}, nil
 		}
@@ -1774,6 +1838,21 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			if ws == "" {
 				return map[string]any{"ok": false, "error": "会话未就绪或不存在", "session_id": sid}, nil
 			}
+			if MCPClientID(ctx) != "" {
+				conn, err := s.ensureSessionConn(ctx, ws)
+				if err != nil || conn == nil {
+					return map[string]any{"ok": false, "error": "CDP 连接失败", "session_id": sid}, nil
+				}
+				s.bindClientSession(ctx, sid)
+				s.mu.Lock()
+				ua := s.cdpUA[ws]
+				s.mu.Unlock()
+				return map[string]any{
+					"ok": true, "session_id": sid,
+					"target":  map[string]any{"id": "owned-runtime", "type": "page", "webSocketDebuggerUrl": ws},
+					"version": ua,
+				}, nil
+			}
 			base = ws
 		}
 		return s.connect(ctx, base, str(args, "target_substr"))
@@ -1781,6 +1860,22 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		sid := strings.TrimSpace(str(args, "session_id"))
 		if sid == "" {
 			return map[string]any{"ok": false, "error": "session_id 必填"}, nil
+		}
+		if MCPClientID(ctx) != "" {
+			ws := s.sessionWebsocket(sid)
+			if ws == "" {
+				return map[string]any{"ok": false, "session_id": sid, "error": "会话未就绪或不存在"}, nil
+			}
+			conn, err := s.ensureSessionConn(ctx, ws)
+			if err != nil || conn == nil {
+				msg := "会话调试桥不可用（可能已关闭）"
+				if err != nil {
+					msg += ": " + err.Error()
+				}
+				return map[string]any{"ok": false, "session_id": sid, "cdp_websocket": ws, "error": msg}, nil
+			}
+			s.bindClientSession(ctx, sid)
+			return map[string]any{"ok": true, "session_id": sid, "cdp_websocket": ws, "client_scoped": true}, nil
 		}
 		return s.SelectSession(ctx, sid)
 	case "cdp_evaluate":
@@ -1936,7 +2031,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return nil, errors.New("动态分析未初始化")
 		}
 		dyn := s.dynamicForArgs(ctx, args)
-		if appid := s.appIDForArgs(args); appid != "" {
+		if appid := s.appIDForArgs(ctx, args); appid != "" {
 			return dyn.UserscriptReloadFor(ctx, appid)
 		}
 		return dyn.UserscriptReload(ctx)
@@ -1999,7 +2094,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		return s.Dynamic.ScanReport()
 	case "package.resolve":
-		id := s.appIDForArgs(args)
+		id := s.appIDForArgs(ctx, args)
 		if id == "" {
 			return nil, errors.New("appid 为空且当前没有活动会话")
 		}

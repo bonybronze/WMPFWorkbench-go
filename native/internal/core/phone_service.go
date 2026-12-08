@@ -39,7 +39,11 @@ func (s *Service) confirmPhoneDialog(ctx context.Context, args phoneArgs) (any, 
 		return result, nil
 	}
 
-	controlID := s.hostControlID(args.SessionID)
+	sid := args.SessionID
+	if sid == "" {
+		sid = s.clientDefaultSessionID(ctx)
+	}
+	controlID := s.hostControlID(sid)
 	// Clear any stale result first so an earlier call can never confirm this one.
 	for _, path := range phoneControlPaths("wmpf-phone-result", controlID) {
 		_ = os.Remove(path)

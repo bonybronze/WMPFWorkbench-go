@@ -293,22 +293,22 @@ func TestAppIDForArgsResolvesSessionAccurately(t *testing.T) {
 		twoHop:   map[string]twoHopSession{},
 	}
 
-	if got := svc.appIDForArgs(map[string]any{"session_id": "sidA"}); got != "wx1111111111111111" {
+	if got := svc.appIDForArgs(context.Background(), map[string]any{"session_id": "sidA"}); got != "wx1111111111111111" {
 		t.Fatalf("sidA -> %q, want wx1111111111111111", got)
 	}
-	if got := svc.appIDForArgs(map[string]any{"session_id": "sidB"}); got != "wx2222222222222222" {
+	if got := svc.appIDForArgs(context.Background(), map[string]any{"session_id": "sidB"}); got != "wx2222222222222222" {
 		t.Fatalf("sidB -> %q, want wx2222222222222222", got)
 	}
 	// Unknown explicit session_id must NOT fall back to another running session.
-	if got := svc.appIDForArgs(map[string]any{"session_id": "sidUnknown"}); got != "" {
+	if got := svc.appIDForArgs(context.Background(), map[string]any{"session_id": "sidUnknown"}); got != "" {
 		t.Fatalf("unknown session_id -> %q, want empty", got)
 	}
 	// Omitted appid & session_id prefers the currently selected activeWS session (sidA, not last sidB).
-	if got := svc.appIDForArgs(map[string]any{}); got != "wx1111111111111111" {
+	if got := svc.appIDForArgs(context.Background(), map[string]any{}); got != "wx1111111111111111" {
 		t.Fatalf("default activeWS -> %q, want wx1111111111111111", got)
 	}
 	// Explicit appid wins over session_id.
-	if got := svc.appIDForArgs(map[string]any{"appid": "wx9999999999999999", "session_id": "sidA"}); got != "wx9999999999999999" {
+	if got := svc.appIDForArgs(context.Background(), map[string]any{"appid": "wx9999999999999999", "session_id": "sidA"}); got != "wx9999999999999999" {
 		t.Fatalf("explicit appid -> %q", got)
 	}
 }
@@ -326,5 +326,101 @@ func TestValidateJumpArgsSessionID(t *testing.T) {
 		"session_id":   "../escape",
 	}); err == nil {
 		t.Fatal("expected invalid session_id to be rejected")
+	}
+}
+
+func TestPerMCPClientDefaultSessionIsolation(t *testing.T) {
+	rt := &stubSharedRuntime{
+		sessions: []map[string]any{
+			{"session_id": "sidA", "appid": "wx1111111111111111", "active_appid": "wx1111111111111111", "state": "debug_ready", "cdp_websocket": "ws://127.0.0.1:62001"},
+			{"session_id": "sidB", "appid": "wx2222222222222222", "active_appid": "wx2222222222222222", "state": "debug_ready", "cdp_websocket": "ws://127.0.0.1:62002"},
+		},
+	}
+	connA := &cdp.Session{}
+	connB := &cdp.Session{}
+	svc := &Service{
+		Runtime: rt,
+		cdpPool: map[string]*cdp.Session{
+			"ws://127.0.0.1:62001": connA,
+			"ws://127.0.0.1:62002": connB,
+		},
+		activeWS:        "ws://127.0.0.1:62001",
+		session:         connA,
+		twoHop:          map[string]twoHopSession{},
+		connectionCheck: func(*cdp.Session) bool { return true },
+	}
+
+	ctxA := WithMCPClientID(context.Background(), "mcp:agent-A")
+	ctxB := WithMCPClientID(context.Background(), "mcp:agent-B")
+
+	// Bind Agent A -> sidA and Agent B -> sidB independently via cdp_select.
+	resA, err := svc.Call(ctxA, "cdp_select", map[string]any{"session_id": "sidA"})
+	if err != nil || resA.(map[string]any)["ok"] != true {
+		t.Fatalf("agent A select failed: %+v err=%v", resA, err)
+	}
+	resB, err := svc.Call(ctxB, "cdp_select", map[string]any{"session_id": "sidB"})
+	if err != nil || resB.(map[string]any)["ok"] != true {
+		t.Fatalf("agent B select failed: %+v err=%v", resB, err)
+	}
+
+	// Agent A omitting session_id must still resolve to sidA / connA / appA even after Agent B selected sidB.
+	if gotConn, gotWS := svc.connAndWSForArgs(ctxA, map[string]any{}); gotConn != connA || gotWS != "ws://127.0.0.1:62001" {
+		t.Fatalf("agent A routed to wrong conn/ws: conn=%p ws=%q", gotConn, gotWS)
+	}
+	if gotConn, gotWS := svc.connAndWSForArgs(ctxB, map[string]any{}); gotConn != connB || gotWS != "ws://127.0.0.1:62002" {
+		t.Fatalf("agent B routed to wrong conn/ws: conn=%p ws=%q", gotConn, gotWS)
+	}
+	if got := svc.appIDForArgs(ctxA, map[string]any{}); got != "wx1111111111111111" {
+		t.Fatalf("agent A default appid=%q want wx1111111111111111", got)
+	}
+	if got := svc.appIDForArgs(ctxB, map[string]any{}); got != "wx2222222222222222" {
+		t.Fatalf("agent B default appid=%q want wx2222222222222222", got)
+	}
+
+	// set_window_visibility without session_id targets each agent's own applet only.
+	winB, err := svc.Call(ctxB, "set_window_visibility", map[string]any{"hide": true})
+	if err != nil || winB.(map[string]any)["session_id"] != "sidB" {
+		t.Fatalf("agent B window toggle targeted wrong session: %+v err=%v", winB, err)
+	}
+	if !rt.windowHidden["sidB:wx2222222222222222"] {
+		t.Fatalf("expected sidB hidden=true, got %+v", rt.windowHidden)
+	}
+	if _, touchedA := rt.windowHidden["sidA:wx1111111111111111"]; touchedA {
+		t.Fatalf("agent B window toggle must not touch sidA: %+v", rt.windowHidden)
+	}
+
+	// Dropping Agent A clears only Agent A's binding.
+	svc.DropMCPClient("mcp:agent-A")
+	if got := svc.clientDefaultSessionID(ctxA); got != "" {
+		t.Fatalf("expected dropped agent A binding cleared, got %q", got)
+	}
+	if got := svc.clientDefaultSessionID(ctxB); got != "sidB" {
+		t.Fatalf("expected agent B binding preserved, got %q", got)
+	}
+}
+
+func TestLaunchReuseIfRunning(t *testing.T) {
+	rt := &stubSharedRuntime{
+		sessions: []map[string]any{
+			{"session_id": "sidA", "appid": "wx1111111111111111", "active_appid": "wx1111111111111111", "state": "debug_ready", "cdp_websocket": "ws://127.0.0.1:62001"},
+		},
+	}
+	svc := &Service{Runtime: rt, twoHop: map[string]twoHopSession{}}
+	ctxB := WithMCPClientID(context.Background(), "mcp:agent-B")
+
+	res, err := svc.Call(ctxB, "launch", map[string]any{
+		"appid":            "wx1111111111111111",
+		"reuse_if_running": true,
+		"wait_ready":       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := res.(map[string]any)
+	if m["session_id"] != "sidA" || m["reused"] != true {
+		t.Fatalf("expected reused sidA, got %+v", m)
+	}
+	if got := svc.clientDefaultSessionID(ctxB); got != "sidA" {
+		t.Fatalf("expected reuse_if_running to bind agent B to sidA, got %q", got)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"net/http"
@@ -13,6 +14,16 @@ import (
 	"wmpfworkbench/contract"
 	"wmpfworkbench/internal/core"
 )
+
+func sessionClientKey(sess *mcp.ServerSession) string {
+	if sess == nil {
+		return ""
+	}
+	if id := strings.TrimSpace(sess.ID()); id != "" {
+		return "mcp:" + id
+	}
+	return fmt.Sprintf("mcp-ptr:%p", sess)
+}
 
 func result(value any, err error) *mcp.CallToolResult {
 	if err != nil {
@@ -79,7 +90,23 @@ func New(c *core.Service) (*mcp.Server, error) {
 	}
 	// The wechat source only exists when the optional sidecar is installed.
 	wechatReady := c != nil && c.WechatSearchAvailable()
-	s := mcp.NewServer(&mcp.Implementation{Name: "wmpf", Version: "0.1.0-native"}, &mcp.ServerOptions{HasTools: true, HasResources: true})
+	s := mcp.NewServer(&mcp.Implementation{Name: "wmpf", Version: "0.1.0-native"}, &mcp.ServerOptions{
+		HasTools:     true,
+		HasResources: true,
+		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
+			if c == nil || req == nil || req.Session == nil {
+				return
+			}
+			key := sessionClientKey(req.Session)
+			if key == "" {
+				return
+			}
+			go func(sess *mcp.ServerSession, cid string) {
+				_ = sess.Wait()
+				c.DropMCPClient(cid)
+			}(req.Session, key)
+		},
+	})
 	for _, frozen := range tools {
 		tool := frozen
 		if tool.Name == "search_mini_programs" {
@@ -122,6 +149,9 @@ func New(c *core.Service) (*mcp.Server, error) {
 			// task and export_status is a quick poll, so no long special-case.
 			ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
 			defer cancel()
+			if key := sessionClientKey(req.Session); key != "" {
+				ctx = core.WithMCPClientID(ctx, key)
+			}
 			value, err := c.Call(ctx, tool.Name, args)
 			return result(value, err), nil
 		})

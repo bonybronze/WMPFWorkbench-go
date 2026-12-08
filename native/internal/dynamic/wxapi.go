@@ -38,8 +38,12 @@ const wxAPISource = `(() => {
     call.completedAt = Date.now();
     call.durationMs = call.completedAt - call.capturedAt;
     call.result = Object.assign({}, call.result || {}, result);
-    if (window.__wmpfWxReplayTaskId != null && result.requestTaskId === window.__wmpfWxReplayTaskId) {
-      window.__wmpfWxReplay = {ok:true, result:result};
+    const tasks = window.__wmpfWxReplayTasks;
+    if (tasks && tasks[String(taskId)]) {
+      const rid = tasks[String(taskId)];
+      delete tasks[String(taskId)];
+      const results = window.__wmpfWxReplayResults || (window.__wmpfWxReplayResults = {});
+      results[rid] = {ok:true, result:result};
     }
   };
   const install = w => {
@@ -146,29 +150,32 @@ func (m *Manager) WxapiReplay(ctx context.Context, args map[string]any) (any, er
 	data := objectArgs(args)
 	delete(data, "api")
 	delete(data, "session_id")
+	reqID := newID("wxrep")
 	expr := ""
 	if api == "wx.request" || api == "request" {
-		expr = fmt.Sprintf("(() => { window.__wmpfWxReplay=null; let wx=null; const visit=w=>{try{if(w&&w.wx&&typeof w.wx.request==='function')wx=w.wx;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!wx)return false; wx.request(Object.assign(%s,{success:r=>window.__wmpfWxReplay={ok:true,result:r},fail:e=>window.__wmpfWxReplay={ok:false,error:String(e&&e.errMsg||e)}}));return true; })()", jsObject(data))
+		expr = fmt.Sprintf("(() => { const id=%s; const map=window.__wmpfWxReplayResults||(window.__wmpfWxReplayResults={}); delete map[id]; let wx=null; const visit=w=>{try{if(w&&w.wx&&typeof w.wx.request==='function')wx=w.wx;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!wx)return false; wx.request(Object.assign(%s,{success:r=>map[id]={ok:true,result:r},fail:e=>map[id]={ok:false,error:String(e&&e.errMsg||e)}}));return true; })()", jsString(reqID), jsObject(data))
 	} else if api == "createRequestTask" {
-		expr = fmt.Sprintf("(() => { window.__wmpfWxReplay=null; window.__wmpfWxReplayTaskId=null; let bridge=null; const visit=w=>{try{if(w&&w.WeixinJSBridge&&typeof w.WeixinJSBridge.invoke==='function')bridge=w.WeixinJSBridge;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!bridge)return false; bridge.invoke('createRequestTask',%s,r=>{if(r&&r.requestTaskId!=null){window.__wmpfWxReplayTaskId=r.requestTaskId;}else{window.__wmpfWxReplay={ok:true,result:r};}});return true; })()", jsObject(data))
+		expr = fmt.Sprintf("(() => { const id=%s; const map=window.__wmpfWxReplayResults||(window.__wmpfWxReplayResults={}); const tasks=window.__wmpfWxReplayTasks||(window.__wmpfWxReplayTasks={}); delete map[id]; let bridge=null; const visit=w=>{try{if(w&&w.WeixinJSBridge&&typeof w.WeixinJSBridge.invoke==='function')bridge=w.WeixinJSBridge;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!bridge)return false; bridge.invoke('createRequestTask',%s,r=>{if(r&&r.requestTaskId!=null){tasks[String(r.requestTaskId)]=id;}else{map[id]={ok:true,result:r};}});return true; })()", jsString(reqID), jsObject(data))
 	} else {
 		name, _ := args["name"].(string)
 		if name == "" {
 			name = api
 		}
-		expr = fmt.Sprintf("(() => { window.__wmpfWxReplay=null; let bridge=null; const visit=w=>{try{if(w&&w.WeixinJSBridge&&typeof w.WeixinJSBridge.invoke==='function')bridge=w.WeixinJSBridge;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!bridge)return false; bridge.invoke(%s,%s,r=>window.__wmpfWxReplay={ok:true,result:r});return true; })()", jsString(name), jsObject(data))
+		expr = fmt.Sprintf("(() => { const id=%s; const map=window.__wmpfWxReplayResults||(window.__wmpfWxReplayResults={}); delete map[id]; let bridge=null; const visit=w=>{try{if(w&&w.WeixinJSBridge&&typeof w.WeixinJSBridge.invoke==='function')bridge=w.WeixinJSBridge;const fs=w&&w.document?w.document.querySelectorAll('iframe'):[];for(const f of fs)visit(f.contentWindow);}catch(e){}}; visit(window); if(!bridge)return false; bridge.invoke(%s,%s,r=>map[id]={ok:true,result:r});return true; })()", jsString(reqID), jsString(name), jsObject(data))
 	}
 	value, err := m.Eval(ctx, expr)
 	if err != nil || value != true {
 		return map[string]any{"submitted": false, "api": api, "request": data}, err
 	}
+	pollExpr := fmt.Sprintf("(() => { const id=%s; const map=window.__wmpfWxReplayResults; if(!map||!(id in map))return null; const v=map[id]; delete map[id]; return v; })()", jsString(reqID))
 	for i := 0; i < 40; i++ {
-		state, err := m.Eval(ctx, "window.__wmpfWxReplay || null")
+		state, err := m.Eval(ctx, pollExpr)
 		if err == nil && state != nil {
 			return map[string]any{"submitted": true, "api": api, "request": data, "response": state}, nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+	_, _ = m.Eval(ctx, fmt.Sprintf("(() => { const id=%s; if(window.__wmpfWxReplayResults) delete window.__wmpfWxReplayResults[id]; const t=window.__wmpfWxReplayTasks; if(t){for(const k of Object.keys(t)){if(t[k]===id)delete t[k];}} })()", jsString(reqID)))
 	return map[string]any{"submitted": true, "api": api, "request": data, "response": map[string]any{"ok": false, "error": "等待重放结果超时"}}, nil
 }
 

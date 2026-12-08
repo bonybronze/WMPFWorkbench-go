@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -20,6 +21,52 @@ import (
 	"wmpfworkbench/internal/portconflict"
 )
 
+func resolveMCPConfigPath(p app.Paths, cfgPath string) string {
+	if cfgPath != "" {
+		return cfgPath
+	}
+	if env := os.Getenv("WMPF_CONSOLE_CONFIG"); env != "" {
+		return env
+	}
+	return filepath.Join(p.Data, "desktop", "config.json")
+}
+
+func resolveMCPPortAndToken(cfg *config.Store, overridePort int) (int, string) {
+	port := overridePort
+	token := ""
+	if cfg != nil {
+		if values, err := cfg.Read(); err == nil {
+			if port == 0 {
+				port = config.Int(values, "mcp_port")
+			}
+			token = config.String(values, "mcp_token")
+		}
+	}
+	if port < 1 || port > 65535 {
+		port = 18767
+	}
+	return port, token
+}
+
+func waitAndProxyStdio(ctx context.Context, cfg *config.Store, overridePort int, wait time.Duration) (bool, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		port, token := resolveMCPPortAndToken(cfg, overridePort)
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+		if token != "" && mcpserver.ProbeHTTP(ctx, baseURL, token) {
+			return true, mcpserver.RunStdioProxy(ctx, baseURL+"/mcp", token)
+		}
+		if time.Now().After(deadline) {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return true, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
 // runMCP serves the same core.Service in MCP mode. The stdio transport must be
 // started by the MCP client (it owns the pipes), but it can live in this single
 // executable because the SDK only needs stdin/stdout.
@@ -30,12 +77,59 @@ func runMCP(root, transport string, port int, cfgPath string) error {
 }
 
 // runMCPWithContext is the cancelable form used when this process is the MCP
-// server itself (the -mcp flag). It owns its own Service because no GUI exists.
+// server itself (the -mcp flag). In stdio mode, if a primary HTTP MCP instance
+// (such as the desktop GUI or an earlier primary stdio process) is already
+// listening for this installation root, this process transparently proxies
+// stdio traffic to it so all concurrent agents share a single HostPool and
+// never kick each other's WeChat account.
 func runMCPWithContext(ctx context.Context, root, transport string, port int, cfgPath string) error {
 	p, err := app.Resolve(root)
 	if err != nil {
 		return err
 	}
+	resolvedCfg := resolveMCPConfigPath(p, cfgPath)
+	cfgStore := config.New(resolvedCfg)
+	var releaseOwner func()
+	startPrimaryHTTP := false
+	primaryPort := port
+
+	if transport == "stdio" && os.Getenv("WMPF_STDIO_NO_PROXY") != "1" {
+		listenPort, token := resolveMCPPortAndToken(cfgStore, port)
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", listenPort)
+		// Fast path: desktop GUI or an existing primary stdio instance is already up.
+		if token != "" && mcpserver.ProbeHTTP(ctx, baseURL, token) {
+			return mcpserver.RunStdioProxy(ctx, baseURL+"/mcp", token)
+		}
+		lockPath := filepath.Join(filepath.Dir(resolvedCfg), "mcp-owner.lock")
+		if cfgPath != "" {
+			lockPath = resolvedCfg + ".owner.lock"
+		}
+		release, acquired, lockErr := tryAcquireOwnerLock(lockPath)
+		if lockErr == nil && !acquired {
+			// Another stdio process won the race and is initializing the HTTP server.
+			if proxied, perr := waitAndProxyStdio(ctx, cfgStore, port, 6*time.Second); proxied {
+				return perr
+			}
+			// Retry acquiring once in case the earlier process exited before listening.
+			release, acquired, _ = tryAcquireOwnerLock(lockPath)
+		}
+		if acquired {
+			// Re-check once after acquiring the lock (e.g. desktop GUI came up first).
+			listenPort, token = resolveMCPPortAndToken(cfgStore, port)
+			baseURL = fmt.Sprintf("http://127.0.0.1:%d", listenPort)
+			if token != "" && mcpserver.ProbeHTTP(ctx, baseURL, token) {
+				release()
+				return mcpserver.RunStdioProxy(ctx, baseURL+"/mcp", token)
+			}
+			releaseOwner = release
+			startPrimaryHTTP = true
+			primaryPort = listenPort
+		}
+	}
+	if releaseOwner != nil {
+		defer releaseOwner()
+	}
+
 	helpers, err := bundle.Ensure(p.Data)
 	if err != nil {
 		return fmt.Errorf("释放内置辅助程序失败：%w", err)
@@ -47,6 +141,21 @@ func runMCPWithContext(ctx context.Context, root, transport string, port int, cf
 		service.Config = config.New(cfgPath)
 		service.Account.Config = service.Config
 		service.Runtime = hostruntime.New(p, service.Config, service.Account)
+	}
+	if startPrimaryHTTP {
+		httpCtx, httpCancel := context.WithCancel(ctx)
+		httpDone := make(chan struct{})
+		go func() {
+			defer close(httpDone)
+			_ = serveMCP(httpCtx, service, "http", primaryPort)
+		}()
+		defer func() {
+			httpCancel()
+			select {
+			case <-httpDone:
+			case <-time.After(3 * time.Second):
+			}
+		}()
 	}
 	return serveMCP(ctx, service, transport, port)
 }
