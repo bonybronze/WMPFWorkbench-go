@@ -1,0 +1,690 @@
+package core
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"wmpfworkbench/internal/cdp"
+)
+
+func buildInspectActiveUIJS(frameName string, maxEls int, includeHidden bool) string {
+	return fmt.Sprintf(`(() => {
+  const wantName = %s;
+  const maxEls = %d;
+  const includeHidden = %t;
+
+  let pf = wantName ? document.querySelector('iframe[name="' + wantName + '"]') : null;
+  if (!pf) {
+    const appFrame = document.querySelector('iframe[name=appContext]');
+    const aw = (appFrame && appFrame.contentWindow) || window;
+    const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
+    const top = pages.length ? pages[pages.length - 1] : null;
+    const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
+    if (wid > 0) pf = document.querySelector('iframe[name="page-frame_' + wid + '"]');
+  }
+  if (!pf) {
+    const candidates = Array.from(document.querySelectorAll('iframe.page_frame'));
+    for (const c of candidates) {
+      try {
+        if (c.contentDocument && c.contentDocument.body && c.contentDocument.body.innerHTML.length > 200) {
+          pf = c; break;
+        }
+      } catch (e) {}
+    }
+  }
+  if (!pf || !pf.contentDocument || !pf.contentDocument.body) {
+    return { ok: false, error: 'active page-frame iframe not accessible' };
+  }
+  const d = pf.contentDocument;
+  const w = pf.contentWindow;
+  const fr = pf.getBoundingClientRect();
+  const vw = w.innerWidth || fr.width || 414;
+  const vh = w.innerHeight || fr.height || 736;
+
+  const interactiveTags = new Set([
+    'wx-button', 'button', 'wx-input', 'input', 'wx-textarea', 'textarea',
+    'wx-navigator', 'a', 'wx-picker', 'wx-switch', 'wx-checkbox', 'wx-radio', 'wx-slider'
+  ]);
+
+  const roleOf = el => {
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'wx-input' || tag === 'input' || tag === 'wx-textarea' || tag === 'textarea') return 'input';
+    if (tag === 'wx-button' || tag === 'button') return 'button';
+    if (tag === 'wx-navigator' || tag === 'a') return 'link';
+    if (tag === 'wx-switch' || tag === 'wx-checkbox' || tag === 'wx-radio') return 'toggle';
+    if (tag === 'wx-picker' || tag === 'wx-slider') return 'picker';
+    return 'clickable';
+  };
+
+  const isInteractive = (el, style) => {
+    const tag = el.tagName.toLowerCase();
+    if (interactiveTags.has(tag)) return true;
+    if (el.getAttribute('role') === 'button' || el.getAttribute('role') === 'tab' || el.getAttribute('role') === 'link') return true;
+    if (el.hasAttribute('data-event-opts') || el.hasAttribute('open-type')) return true;
+    if (style && style.cursor === 'pointer') {
+      const txt = (el.innerText || '').trim();
+      if (txt.length > 0 && txt.length <= 80) return true;
+    }
+    if ((tag === 'wx-view' || tag === 'wx-text') && el.children.length === 0) {
+      const txt = (el.textContent || '').trim();
+      if (txt.length >= 1 && txt.length <= 40) {
+        const p = el.parentElement;
+        if (p && (p.hasAttribute('data-event-opts') || p.getAttribute('role') === 'button' || (w.getComputedStyle(p).cursor === 'pointer'))) {
+          return false; // parent will be captured
+        }
+      }
+    }
+    return false;
+  };
+
+  const results = [];
+  const seenRects = new Set();
+  const walk = root => {
+    if (!root) return;
+    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const el of nodes) {
+      if (el.shadowRoot) walk(el.shadowRoot);
+      let style;
+      try { style = w.getComputedStyle(el); } catch (e) { continue; }
+      if (!isInteractive(el, style)) continue;
+      if (!includeHidden) {
+        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.02) continue;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width < 6 || r.height < 6) continue;
+      const inVP = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+      if (!includeHidden && !inVP) continue;
+
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      if (!includeHidden && cx >= 0 && cy >= 0 && cx < vw && cy < vh) {
+        try {
+          const hit = d.elementFromPoint(cx, cy);
+          if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+            continue; // occluded by overlay/modal
+          }
+        } catch (e) {}
+      }
+
+      const key = Math.round(r.left/4) + ':' + Math.round(r.top/4) + ':' + Math.round(r.width/4) + ':' + Math.round(r.height/4);
+      if (seenRects.has(key)) continue;
+      seenRects.add(key);
+
+      const tag = el.tagName.toLowerCase();
+      const rawText = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      const text = rawText.length > 60 ? rawText.slice(0, 60) + '...' : rawText;
+      let val = '';
+      if ('value' in el && typeof el.value === 'string') val = el.value.slice(0, 60);
+      else if (el.getAttribute('value')) val = String(el.getAttribute('value')).slice(0, 60);
+      const placeholder = el.getAttribute('placeholder') || '';
+      const openType = el.getAttribute('open-type') || '';
+      let hint = '';
+      if (openType) hint = 'native:' + openType;
+      else if (el.hasAttribute('data-event-opts')) hint = '__e';
+      else if (el.getAttribute('id')) hint = '#' + el.getAttribute('id');
+
+      results.push({
+        tag: tag,
+        role: roleOf(el),
+        text: text,
+        value: val,
+        placeholder: placeholder,
+        open_type: openType,
+        event_hint: hint,
+        disabled: !!(el.disabled || el.hasAttribute('disabled')),
+        in_viewport: inVP,
+        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+      });
+    }
+  };
+  walk(d.body);
+
+  // Fallback: if strict interactive heuristics found very few nodes, also include short leaf wx-view/wx-text elements
+  if (results.length < 3) {
+    const fallbackNodes = d.body.querySelectorAll('wx-view, wx-text, wx-image');
+    for (const el of fallbackNodes) {
+      if (results.length >= maxEls) break;
+      const r = el.getBoundingClientRect();
+      if (r.width < 20 || r.height < 16 || r.width > vw * 0.98 && r.height > vh * 0.7) continue;
+      const inVP = r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+      if (!inVP) continue;
+      const txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+      if (!txt || txt.length > 40) continue;
+      const key = Math.round(r.left/4) + ':' + Math.round(r.top/4) + ':' + Math.round(r.width/4) + ':' + Math.round(r.height/4);
+      if (seenRects.has(key)) continue;
+      seenRects.add(key);
+      results.push({
+        tag: el.tagName.toLowerCase(),
+        role: 'text',
+        text: txt,
+        value: '',
+        placeholder: '',
+        open_type: '',
+        event_hint: '',
+        disabled: false,
+        in_viewport: true,
+        rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    frame_name: pf.name || '',
+    frame_rect: { x: Math.round(fr.left), y: Math.round(fr.top), w: Math.round(fr.width), h: Math.round(fr.height) },
+    viewport: { width: Math.round(vw), height: Math.round(vh), dpr: w.devicePixelRatio || 1 },
+    scroll: { top: Math.round(w.scrollY || d.documentElement.scrollTop || 0), height: Math.round(d.documentElement.scrollHeight || 0) },
+    total_matched: results.length,
+    truncated: results.length > maxEls,
+    elements: results.slice(0, maxEls)
+  };
+})()`, jsString(frameName), maxEls, includeHidden)
+}
+
+func buildInspectH5UIJS(maxEls int) string {
+	return fmt.Sprintf(`(() => {
+  const maxEls = %d;
+  const vw = window.innerWidth || 414;
+  const vh = window.innerHeight || 736;
+  const nodes = document.querySelectorAll('a, button, input, textarea, select, [role="button"], [onclick]');
+  const out = [];
+  for (const el of nodes) {
+    if (out.length >= maxEls) break;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.02) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width < 6 || r.height < 6) continue;
+    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) continue;
+    out.push({
+      tag: el.tagName.toLowerCase(),
+      role: (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') ? 'input' : 'button',
+      text: (el.innerText || el.value || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+      placeholder: el.getAttribute('placeholder') || '',
+      rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+    });
+  }
+  return { ok: true, title: document.title, url: location.href, elements: out };
+})()`, maxEls)
+}
+
+func (s *Service) inspectActiveUI(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, activeFrameName string, h5Contexts []cdp.ExecutionContext, maxEls int, includeHidden bool) (map[string]any, error) {
+	var raw struct {
+		OK           bool   `json:"ok"`
+		Error        string `json:"error"`
+		FrameName    string `json:"frame_name"`
+		FrameRect    struct {
+			X float64 `json:"x"`
+			Y float64 `json:"y"`
+			W float64 `json:"w"`
+			H float64 `json:"h"`
+		} `json:"frame_rect"`
+		Viewport     map[string]any `json:"viewport"`
+		Scroll       map[string]any `json:"scroll"`
+		TotalMatched int            `json:"total_matched"`
+		Truncated    bool           `json:"truncated"`
+		Elements     []struct {
+			Tag         string `json:"tag"`
+			Role        string `json:"role"`
+			Text        string `json:"text"`
+			Value       string `json:"value"`
+			Placeholder string `json:"placeholder"`
+			OpenType    string `json:"open_type"`
+			EventHint   string `json:"event_hint"`
+			Disabled    bool   `json:"disabled"`
+			InViewport  bool   `json:"in_viewport"`
+			Rect        struct {
+				X float64 `json:"x"`
+				Y float64 `json:"y"`
+				W float64 `json:"w"`
+				H float64 `json:"h"`
+			} `json:"rect"`
+		} `json:"elements"`
+	}
+	if err := evalJSON(ctx, conn, 0, buildInspectActiveUIJS(activeFrameName, maxEls, includeHidden), false, &raw); err != nil {
+		return nil, err
+	}
+	if !raw.OK {
+		return nil, fmt.Errorf("%s", raw.Error)
+	}
+
+	auto.mu.Lock()
+	nextGen := auto.pageGen + 1
+	auto.mu.Unlock()
+
+	refs := make([]uiRef, 0, len(raw.Elements))
+	publicEls := make([]map[string]any, 0, len(raw.Elements))
+	for i, el := range raw.Elements {
+		refID := fmt.Sprintf("@e%d", i+1)
+		refs = append(refs, uiRef{
+			Ref:       refID,
+			FrameName: raw.FrameName,
+			PageGen:   nextGen,
+			Tag:       el.Tag,
+			Role:      el.Role,
+			Text:      el.Text,
+			OpenType:  el.OpenType,
+			X:         el.Rect.X,
+			Y:         el.Rect.Y,
+			W:         el.Rect.W,
+			H:         el.Rect.H,
+			FrameX:    raw.FrameRect.X,
+			FrameY:    raw.FrameRect.Y,
+		})
+		item := map[string]any{
+			"ref":         refID,
+			"tag":         el.Tag,
+			"role":        el.Role,
+			"text":        el.Text,
+			"in_viewport": el.InViewport,
+			"disabled":    el.Disabled,
+			"rect":        map[string]any{"x": el.Rect.X, "y": el.Rect.Y, "w": el.Rect.W, "h": el.Rect.H},
+		}
+		if el.Value != "" {
+			item["value"] = el.Value
+		}
+		if el.Placeholder != "" {
+			item["placeholder"] = el.Placeholder
+		}
+		if el.OpenType != "" {
+			item["open_type"] = el.OpenType
+		}
+		if el.EventHint != "" {
+			item["event_hint"] = el.EventHint
+		}
+		publicEls = append(publicEls, item)
+	}
+
+	// If <web-view> H5 contexts are active, also collect interactive H5 elements as @h1..@hN.
+	h5Public := []map[string]any{}
+	if len(h5Contexts) > 0 {
+		h5Ctx := h5Contexts[len(h5Contexts)-1]
+		var h5Raw struct {
+			OK       bool   `json:"ok"`
+			Title    string `json:"title"`
+			URL      string `json:"url"`
+			Elements []struct {
+				Tag         string `json:"tag"`
+				Role        string `json:"role"`
+				Text        string `json:"text"`
+				Placeholder string `json:"placeholder"`
+				Rect        struct {
+					X float64 `json:"x"`
+					Y float64 `json:"y"`
+					W float64 `json:"w"`
+					H float64 `json:"h"`
+				} `json:"rect"`
+			} `json:"elements"`
+		}
+		if err := evalJSON(ctx, conn, h5Ctx.ID, buildInspectH5UIJS(30), false, &h5Raw); err == nil && h5Raw.OK {
+			for i, el := range h5Raw.Elements {
+				refID := fmt.Sprintf("@h%d", i+1)
+				refs = append(refs, uiRef{
+					Ref:       refID,
+					ContextID: h5Ctx.ID,
+					IsH5:      true,
+					PageGen:   nextGen,
+					Tag:       el.Tag,
+					Role:      el.Role,
+					Text:      el.Text,
+					X:         el.Rect.X,
+					Y:         el.Rect.Y,
+					W:         el.Rect.W,
+					H:         el.Rect.H,
+				})
+				h5Public = append(h5Public, map[string]any{
+					"ref":         refID,
+					"context_id":  h5Ctx.ID,
+					"tag":         el.Tag,
+					"role":        el.Role,
+					"text":        el.Text,
+					"placeholder": el.Placeholder,
+					"rect":        map[string]any{"x": el.Rect.X, "y": el.Rect.Y, "w": el.Rect.W, "h": el.Rect.H},
+				})
+			}
+		}
+	}
+
+	auto.setRefs(nextGen, refs)
+
+	out := map[string]any{
+		"frame_name":    raw.FrameName,
+		"frame_rect":    map[string]any{"x": raw.FrameRect.X, "y": raw.FrameRect.Y, "w": raw.FrameRect.W, "h": raw.FrameRect.H},
+		"viewport":      raw.Viewport,
+		"scroll":        raw.Scroll,
+		"total_matched": raw.TotalMatched,
+		"truncated":     raw.Truncated,
+		"elements":      publicEls,
+	}
+	if len(h5Public) > 0 {
+		out["h5_elements"] = h5Public
+	}
+	return out, nil
+}
+
+func dispatchCDPMouseClick(ctx context.Context, conn *cdp.Session, x, y float64) error {
+	rx := math.Round(x*10) / 10
+	ry := math.Round(y*10) / 10
+	if _, err := conn.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mouseMoved", "x": rx, "y": ry, "button": "none",
+	}, ""); err != nil {
+		return err
+	}
+	if _, err := conn.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mousePressed", "x": rx, "y": ry, "button": "left", "buttons": 1, "clickCount": 1,
+	}, ""); err != nil {
+		return err
+	}
+	time.Sleep(35 * time.Millisecond)
+	_, err := conn.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+		"type": "mouseReleased", "x": rx, "y": ry, "button": "left", "buttons": 0, "clickCount": 1,
+	}, "")
+	return err
+}
+
+func locateElementInActiveFrameJS(text, selector string, index int) string {
+	return fmt.Sprintf(`(() => {
+  const wantText = %s;
+  const wantSel = %s;
+  const wantIdx = %d;
+
+  const appFrame = document.querySelector('iframe[name=appContext]');
+  const aw = (appFrame && appFrame.contentWindow) || window;
+  const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
+  const top = pages.length ? pages[pages.length - 1] : null;
+  const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
+  let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : null;
+  if (!pf) pf = document.querySelector('iframe.page_frame');
+  if (!pf || !pf.contentDocument || !pf.contentDocument.body) return { ok: false, error: 'active page-frame missing' };
+
+  const d = pf.contentDocument;
+  const w = pf.contentWindow;
+  const matches = [];
+  const walk = root => {
+    if (!root) return;
+    const nodes = root.querySelectorAll ? root.querySelectorAll('*') : [];
+    for (const el of nodes) {
+      if (el.shadowRoot) walk(el.shadowRoot);
+      let style;
+      try { style = w.getComputedStyle(el); } catch (e) { continue; }
+      if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.02) continue;
+      if (wantSel) {
+        try { if (el.matches(wantSel)) matches.push(el); } catch (e) {}
+      } else if (wantText) {
+        const txt = (el.innerText || el.textContent || el.getAttribute('placeholder') || '').replace(/\s+/g, ' ').trim();
+        if (txt && txt.includes(wantText)) matches.push(el);
+      }
+    }
+  };
+  walk(d.body);
+  if (matches.length === 0) return { ok: false, error: '未找到匹配元素' };
+
+  // Prefer the most specific (deepest / smallest area) visible match when searching by text
+  if (wantText && !wantSel && matches.length > 1) {
+    matches.sort((a, b) => {
+      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+      return (ra.width * ra.height) - (rb.width * rb.height);
+    });
+  }
+  const el = matches[Math.min(Math.max(0, wantIdx), matches.length - 1)];
+  try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) {}
+  const fr = pf.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return { ok: false, error: '匹配元素尺寸为空' };
+  return {
+    ok: true,
+    tag: el.tagName.toLowerCase(),
+    text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 60),
+    x: fr.left + r.left + r.width / 2,
+    y: fr.top + r.top + r.height / 2,
+    rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+  };
+})()`, jsString(text), jsString(selector), index)
+}
+
+func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, _ string, args map[string]any) (map[string]any, error) {
+	ref := strings.TrimSpace(str(args, "ref"))
+	text := strings.TrimSpace(str(args, "text"))
+	selector := strings.TrimSpace(str(args, "selector"))
+	index := integer(args, "index")
+
+	if ref == "" && text == "" && selector == "" {
+		return map[string]any{"ok": false, "error": "tap 需要 ref（如 @e1）、text 或 selector"}, nil
+	}
+
+	if ref != "" {
+		r, curGen, ok := auto.getRef(ref)
+		if !ok {
+			return map[string]any{"ok": false, "code": "stale_ref", "error": "未找到元素引用 " + ref + "，请先调用 applet.inspect(depth='ui')"}, nil
+		}
+		if r.PageGen != curGen {
+			return map[string]any{"ok": false, "code": "stale_ref", "error": "元素引用已过期，请先重新调用 applet.inspect(depth='ui')"}, nil
+		}
+		if r.IsH5 && r.ContextID > 0 {
+			expr := fmt.Sprintf(`(() => {
+  const el = document.elementFromPoint(%f, %f);
+  if (!el) return {ok:false, error:'H5 element not found at point'};
+  el.click();
+  return {ok:true, tag:el.tagName.toLowerCase(), text:(el.innerText||'').trim().slice(0,60)};
+})()`, r.X+r.W/2, r.Y+r.H/2)
+			var res map[string]any
+			if err := evalJSON(ctx, conn, r.ContextID, expr, false, &res); err != nil {
+				return nil, err
+			}
+			return res, nil
+		}
+		vx := r.FrameX + r.X + r.W/2
+		vy := r.FrameY + r.Y + r.H/2
+		if err := dispatchCDPMouseClick(ctx, conn, vx, vy); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":    true,
+			"ref":   ref,
+			"tag":   r.Tag,
+			"text":  r.Text,
+			"point": map[string]any{"x": math.Round(vx), "y": math.Round(vy)},
+		}, nil
+	}
+
+	var loc struct {
+		OK    bool           `json:"ok"`
+		Error string         `json:"error"`
+		Tag   string         `json:"tag"`
+		Text  string         `json:"text"`
+		X     float64        `json:"x"`
+		Y     float64        `json:"y"`
+		Rect  map[string]any `json:"rect"`
+	}
+	if err := evalJSON(ctx, conn, 0, locateElementInActiveFrameJS(text, selector, index), false, &loc); err != nil {
+		return nil, err
+	}
+	if !loc.OK {
+		return map[string]any{"ok": false, "error": loc.Error}, nil
+	}
+	if err := dispatchCDPMouseClick(ctx, conn, loc.X, loc.Y); err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"ok":    true,
+		"tag":   loc.Tag,
+		"text":  loc.Text,
+		"point": map[string]any{"x": math.Round(loc.X), "y": math.Round(loc.Y)},
+		"rect":  loc.Rect,
+	}, nil
+}
+
+func (s *Service) actInput(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, _ string, args map[string]any) (map[string]any, error) {
+	value, hasVal := args["value"].(string)
+	if !hasVal {
+		return map[string]any{"ok": false, "error": "input 需要 value 字符串"}, nil
+	}
+	clearFirst := true
+	if b, ok := args["clear"].(bool); ok {
+		clearFirst = b
+	}
+	submit := boolean(args, "submit")
+
+	// Locate and click the input element to give it native focus.
+	tapRes, err := s.actTap(ctx, conn, auto, "", args)
+	if err != nil {
+		return nil, err
+	}
+	if tapRes == nil || tapRes["ok"] != true {
+		return tapRes, nil
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	if clearFirst {
+		// Select all (Ctrl+A) then Backspace via CDP Input events.
+		_, _ = conn.Send(ctx, "Input.dispatchKeyEvent", map[string]any{
+			"type": "rawKeyDown", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2,
+		}, "")
+		_, _ = conn.Send(ctx, "Input.dispatchKeyEvent", map[string]any{
+			"type": "keyUp", "key": "a", "code": "KeyA", "windowsVirtualKeyCode": 65, "modifiers": 2,
+		}, "")
+		_, _ = conn.Send(ctx, "Input.dispatchKeyEvent", map[string]any{
+			"type": "rawKeyDown", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8,
+		}, "")
+		_, _ = conn.Send(ctx, "Input.dispatchKeyEvent", map[string]any{
+			"type": "keyUp", "key": "Backspace", "code": "Backspace", "windowsVirtualKeyCode": 8,
+		}, "")
+	}
+
+	if value != "" {
+		if _, err := conn.Send(ctx, "Input.insertText", map[string]any{"text": value}, ""); err != nil {
+			return nil, err
+		}
+	}
+
+	if submit {
+		time.Sleep(40 * time.Millisecond)
+		_, _ = conn.Send(ctx, "Input.dispatchKeyEvent", map[string]any{
+			"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
+		}, "")
+		_, _ = conn.Send(ctx, "Input.dispatchKeyEvent", map[string]any{
+			"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13,
+		}, "")
+	}
+
+	// Read back the focused input's actual value so caller gets verifiable feedback.
+	var readback struct {
+		Value string `json:"value"`
+		Tag   string `json:"tag"`
+	}
+	_ = evalJSON(ctx, conn, 0, `(() => {
+  const appFrame = document.querySelector('iframe[name=appContext]');
+  const aw = (appFrame && appFrame.contentWindow) || window;
+  const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
+  const top = pages.length ? pages[pages.length - 1] : null;
+  const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
+  let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : document.querySelector('iframe.page_frame');
+  const d = pf && pf.contentDocument;
+  let ae = d && d.activeElement;
+  while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+  if (!ae) return { value: '', tag: '' };
+  return { value: String(ae.value != null ? ae.value : ''), tag: ae.tagName.toLowerCase() };
+})()`, false, &readback)
+
+	return map[string]any{
+		"ok":             true,
+		"input_value":    value,
+		"readback_value": readback.Value,
+		"readback_tag":   readback.Tag,
+		"submitted":      submit,
+		"point":          tapRes["point"],
+	}, nil
+}
+
+func (s *Service) actScroll(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, args map[string]any) (map[string]any, error) {
+	dir := strings.ToLower(strings.TrimSpace(str(args, "direction")))
+	if dir == "" {
+		dir = "down"
+	}
+	dist := integer(args, "distance")
+	if dist <= 0 {
+		dist = 420
+	}
+	toText := strings.TrimSpace(str(args, "to_text"))
+	containerRef := strings.TrimSpace(str(args, "container_ref"))
+
+	if containerRef != "" {
+		r, _, ok := auto.getRef(containerRef)
+		if !ok {
+			return map[string]any{"ok": false, "code": "stale_ref", "error": "未找到容器引用 " + containerRef}, nil
+		}
+		cx, cy := r.FrameX+r.X+r.W/2, r.FrameY+r.Y+r.H/2
+		dx, dy := 0.0, float64(dist)
+		switch dir {
+		case "up":
+			dy = -float64(dist)
+		case "left":
+			dx, dy = -float64(dist), 0
+		case "right":
+			dx, dy = float64(dist), 0
+		}
+		_, err := conn.Send(ctx, "Input.dispatchMouseEvent", map[string]any{
+			"type": "mouseWheel", "x": cx, "y": cy, "deltaX": dx, "deltaY": dy,
+		}, "")
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "container_ref": containerRef, "direction": dir, "distance": dist}, nil
+	}
+
+	expr := fmt.Sprintf(`(() => {
+  const dir = %s;
+  const dist = %d;
+  const toText = %s;
+  const appFrame = document.querySelector('iframe[name=appContext]');
+  const aw = (appFrame && appFrame.contentWindow) || window;
+  const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
+  const top = pages.length ? pages[pages.length - 1] : null;
+  const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
+  let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : document.querySelector('iframe.page_frame');
+  if (!pf || !pf.contentWindow || !pf.contentDocument) return {ok:false, error:'active page-frame missing'};
+  const w = pf.contentWindow, d = pf.contentDocument;
+  const beforeY = Math.round(w.scrollY || d.documentElement.scrollTop || 0);
+  if (toText) {
+    const all = d.body.querySelectorAll('*');
+    for (const el of all) {
+      const t = (el.innerText || '').trim();
+      if (t && t.includes(toText)) {
+        try { el.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch (e) {}
+        const afterY = Math.round(w.scrollY || d.documentElement.scrollTop || 0);
+        return {ok:true, scrolled_to_text:toText, before_y:beforeY, after_y:afterY};
+      }
+    }
+    return {ok:false, error:'未在页面中找到文本: ' + toText};
+  }
+  let dx = 0, dy = 0;
+  if (dir === 'down') dy = dist;
+  else if (dir === 'up') dy = -dist;
+  else if (dir === 'right') dx = dist;
+  else if (dir === 'left') dx = -dist;
+  w.scrollBy(dx, dy);
+  // Also scroll active wx-scroll-view if page itself did not scroll
+  const afterPageY = Math.round(w.scrollY || d.documentElement.scrollTop || 0);
+  let scrolledContainer = false;
+  if (afterPageY === beforeY && (dy !== 0 || dx !== 0)) {
+    const svs = Array.from(d.querySelectorAll('wx-scroll-view, [style*="overflow"]'));
+    for (const sv of svs) {
+      if (sv.scrollHeight > sv.clientHeight + 10 || sv.scrollWidth > sv.clientWidth + 10) {
+        sv.scrollTop += dy;
+        sv.scrollLeft += dx;
+        scrolledContainer = true;
+        break;
+      }
+    }
+  }
+  const finalY = Math.round(w.scrollY || d.documentElement.scrollTop || 0);
+  return {ok:true, direction:dir, distance:dist, before_y:beforeY, after_y:finalY, scrolled_container:scrolledContainer};
+})()`, jsString(dir), dist, jsString(toText))
+	var res map[string]any
+	if err := evalJSON(ctx, conn, 0, expr, false, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}

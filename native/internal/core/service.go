@@ -436,6 +436,9 @@ func (s *Service) closeSessionResources(ctx context.Context, sid string) (any, e
 		if s.breakpointsMap != nil {
 			delete(s.breakpointsMap, closingWS)
 		}
+		if s.automations != nil {
+			delete(s.automations, closingWS)
+		}
 	}
 	if closingWS != "" && s.cdpPool != nil {
 		closingConn = s.cdpPool[closingWS]
@@ -746,6 +749,7 @@ type Service struct {
 	breakpointsMap map[string]*BreakpointTool
 	fetches        map[string]*FetchTool
 	networks       map[string]*NetworkTool
+	automations    map[string]*SessionAutomation
 	netDB          *netdb.Store
 	maintStop      chan struct{}
 }
@@ -795,7 +799,7 @@ func New(p app.Paths) *Service {
 	})
 	launchClient := launch.New(a)
 	runtimeManager := hostruntime.New(p, cfg, a)
-	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Wechat: &wechat.Searcher{Exe: wechat.Locate(p.Data), Store: remoteHome}, Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool(), breakpointsMap: map[string]*BreakpointTool{}, fetches: map[string]*FetchTool{}, networks: map[string]*NetworkTool{}}
+	svc := &Service{Paths: p, Config: cfg, Account: a, Local: catalog.NewLocal(p), Online: catalog.NewOnline(a), Wechat: &wechat.Searcher{Exe: wechat.Locate(p.Data), Store: remoteHome}, Jobs: wxapkg.New(p, tool), LoginSvc: loginsvc.New(p, cfg), Dump: dump, Exports: export.New(dump), Runtime: runtimeManager, RemoteHome: remoteHome, DumpWorkspace: workspace, twoHop: map[string]twoHopSession{}, breakpoints: newBreakpointTool(), fetch: newFetchTool(), network: newNetworkTool(), breakpointsMap: map[string]*BreakpointTool{}, fetches: map[string]*FetchTool{}, networks: map[string]*NetworkTool{}, automations: map[string]*SessionAutomation{}}
 	if store, err := netdb.Open(filepath.Join(p.Data, "desktop", "network.db")); err == nil {
 		svc.netDB = store
 		svc.maintStop = make(chan struct{})
@@ -897,6 +901,7 @@ func (s *Service) Close() {
 	s.networks = nil
 	s.fetches = nil
 	s.breakpointsMap = nil
+	s.automations = nil
 	s.cdpPool = nil
 	s.session = nil
 	s.activeWS = ""
@@ -1473,7 +1478,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if len(pk) > 0 {
 			packageSource = pk[0].Source
 		}
-		return map[string]any{"appid": id, "display_appid": id, "listing_state": listing.State, "listing_reason": listing.Reason, "listed": listing.Listed, "launch_mode_hint": map[bool]string{true: "direct", false: "two_hop"}[listing.Listed], "package_source": packageSource, "indexed": indexed, "packages": pk, "package_bytes": total, "packages_all_encrypted": all, "plaintext_file_count": pt.PlaintextFiles, "base_library": libs}, nil
+		return map[string]any{"appid": id, "display_appid": id, "listing_state": listing.State, "listing_reason": listing.Reason, "listed": listing.Listed, "launch_mode_hint": map[bool]string{true: "direct", false: "two_hop"}[listing.Listed], "package_source": packageSource, "indexed": indexed, "packages": pk, "package_bytes": total, "packages_all_encrypted": all, "plaintext_file_count": pt.PlaintextFiles, "base_library": libs, "source_readiness": s.sourceReadiness(ctx, args, id, pk)}, nil
 	case "extract_api_surface":
 		id := s.appIDForArgs(ctx, args)
 		listing, _ := s.listingState(ctx, id)
@@ -1483,6 +1488,14 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		row["appid"] = id
 		row["listing_state"] = listing.State
+		if boolean(args, "include_page_map") && id != "" {
+			if dir := s.findNewestUnpackedDir(id); dir != "" {
+				if pm, perr := source.BuildPageMap(dir, 80); perr == nil {
+					row["page_map_dir"] = dir
+					row["page_map"] = pm
+				}
+			}
+		}
 		return row, err
 	case "decrypt_wxapkg":
 		switch str(args, "action") {
@@ -2095,6 +2108,14 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return nil, errors.New("动态分析未初始化")
 		}
 		return s.Dynamic.ScanReport()
+	case "applet.inspect":
+		return s.appletInspect(ctx, args)
+	case "applet.act":
+		return s.appletAct(ctx, args)
+	case "applet.screenshot":
+		return s.appletScreenshot(ctx, args)
+	case "applet.trace":
+		return s.appletTrace(ctx, args)
 	case "package.resolve":
 		id := s.appIDForArgs(ctx, args)
 		if id == "" {
@@ -2112,7 +2133,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if len(packages) > 0 {
 			packageSource = packages[0].Source
 		}
-		return map[string]any{"appid": id, "indexed": indexed, "packages": packages, "package_source": packageSource}, nil
+		return map[string]any{"appid": id, "indexed": indexed, "packages": packages, "package_source": packageSource, "source_readiness": s.sourceReadiness(ctx, args, id, packages)}, nil
 	}
 	return nil, errors.New("unsupported tool or action")
 }
