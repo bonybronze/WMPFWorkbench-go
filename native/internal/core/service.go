@@ -1266,7 +1266,9 @@ func (s *Service) dynamicForArgs(ctx context.Context, args map[string]any) *dyna
 	return s.Dynamic.WithCDP(conn)
 }
 
-func notConnected() map[string]any { return map[string]any{"ok": false, "error": "先调 cdp_connect"} }
+func notConnected() map[string]any {
+	return map[string]any{"ok": false, "error": "当前无可用 CDP 会话：请先调用 launch(appid=..., wait_ready=true) 等待就绪，或传已运行会话的 session_id / 先调 cdp_connect"}
+}
 
 // netMaxRequests caps captured requests so the database cannot grow without
 // bound during long sessions; the oldest rows are dropped first.
@@ -1926,7 +1928,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 	case "cdp_events":
 		conn := s.connForArgs(ctx, args)
 		if conn == nil {
-			return map[string]any{"ok": false, "code": "not_connected", "error": "先调 cdp_connect"}, nil
+			return map[string]any{"ok": false, "code": "not_connected", "error": "当前无可用 CDP 会话：请先调用 launch(appid=..., wait_ready=true) 等待就绪，或传 session_id / 先调 cdp_connect"}, nil
 		}
 		methods := []string{}
 		switch list := args["method_filter"].(type) {

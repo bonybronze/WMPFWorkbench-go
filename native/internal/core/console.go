@@ -15,7 +15,7 @@ import (
 func (s *Service) consoleList(ctx context.Context, args map[string]any) (any, error) {
 	conn := s.connForArgs(ctx, args)
 	if conn == nil {
-		return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
+		return map[string]any{"ok": false, "code": "not_connected", "error": "当前无可用 CDP 会话：请先调用 launch(appid=..., wait_ready=true) 等待就绪，或传 session_id / 先调用 cdp_connect"}, nil
 	}
 	opts := cdp.ReadOptions{
 		Methods:  []string{"Runtime.consoleAPICalled"},
@@ -157,7 +157,7 @@ func (s *Service) consoleEval(ctx context.Context, args map[string]any) (any, er
 	}
 	conn := s.connForArgs(ctx, args)
 	if conn == nil {
-		return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect"}, nil
+		return map[string]any{"ok": false, "code": "not_connected", "error": "当前无可用 CDP 会话：请先调用 launch(appid=..., wait_ready=true) 等待就绪，或传 session_id / 先调用 cdp_connect"}, nil
 	}
 	params, _ := json.Marshal(map[string]any{
 		"expression": expression, "returnByValue": true, "generatePreview": true,

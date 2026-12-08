@@ -139,6 +139,6 @@
       "icon": "图标 URL",
       "refer": "如「1万+人最近使用」"
     },
-    "launch_note": "launch 要求该 appid 本地已有包，或用 path 指定包文件；在线搜索命中的 appid 不保证能直接独立启动。"
+    "launch_note": "拿到 appid 后可直接调用 launch(appid, wait_ready=true)：已收录小程序会直接拉起，未收录小程序会自动走二跳（two_hop）下载并打开，无需本地提前有包；若仅需离线源码审计，可直接调 export_mini_program(appid, unpack=true, beautify=true)。"
   }
 }

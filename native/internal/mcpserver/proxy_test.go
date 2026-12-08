@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,6 +78,16 @@ func TestStdioProxyForwardsToolsAndResourcesWithDistinctClientSessions(t *testin
 
 	if up1.ID() == "" || up2.ID() == "" || up1.ID() == up2.ID() {
 		t.Fatalf("expected distinct non-empty upstream session IDs, got up1=%q up2=%q", up1.ID(), up2.ID())
+	}
+	for _, initRes := range []*mcp.InitializeResult{up1.InitializeResult(), cs1.InitializeResult()} {
+		if initRes == nil {
+			t.Fatal("missing InitializeResult")
+		}
+		for _, want := range []string{"wait_ready=true", "iframe[name=appContext]", "close_runtime"} {
+			if !strings.Contains(initRes.Instructions, want) {
+				t.Fatalf("InitializeResult.Instructions missing %q", want)
+			}
+		}
 	}
 
 	tools, err := cs1.ListTools(ctx, nil)

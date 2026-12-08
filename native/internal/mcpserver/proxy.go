@@ -71,7 +71,12 @@ func ProbeHTTP(ctx context.Context, baseURL, token string) bool {
 // its own upstream ClientSession, the primary server automatically assigns it a
 // distinct Mcp-Session-Id for per-agent default session isolation.
 func NewProxyServer(upstream *mcp.ClientSession) *mcp.Server {
+	instructions := ServerInstructions
+	if upstream != nil && upstream.InitializeResult() != nil && upstream.InitializeResult().Instructions != "" {
+		instructions = upstream.InitializeResult().Instructions
+	}
 	s := mcp.NewServer(&mcp.Implementation{Name: "wmpf", Version: "0.1.0-native"}, &mcp.ServerOptions{
+		Instructions: instructions,
 		HasTools:     true,
 		HasResources: true,
 	})

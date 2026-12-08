@@ -3,35 +3,35 @@
     "name": "wmpf-sdk-reference",
     "title": "WMPF SDK ABI / 配置键 / 错误码",
     "uri": "wmpf://reference/sdk",
-    "description": "",
+    "description": "WMPF 原生 SDK 导出函数、配置键、Action 协议与错误码参考（仅底层排障时读取）",
     "mimeType": "text/plain"
   },
   {
     "name": "wmpf-relay-reference",
     "title": "XWeb 中继契约",
     "uri": "wmpf://reference/relay",
-    "description": "",
+    "description": "XWeb 远程调试中继协议与内部源码模块参考（仅调试通道排障时读取）",
     "mimeType": "text/plain"
   },
   {
     "name": "wmpf-netlog-reference",
     "title": "NetLog 采集触发说明",
     "uri": "wmpf://reference/netlog",
-    "description": "",
+    "description": "Chromium NetLog 离线抓包文件的触发方式与路径约定",
     "mimeType": "text/plain"
   },
   {
     "name": "wmpf-live-status",
     "title": "运行时进程与配置诊断",
     "uri": "wmpf://status",
-    "description": "",
+    "description": "本机 WMPF 运行时路径、数据目录与可执行文件可用性实时快照",
     "mimeType": "text/plain"
   },
   {
     "name": "wmpf-search-reference",
     "title": "小程序搜索来源与限制",
     "uri": "wmpf://reference/search",
-    "description": "",
+    "description": "search_mini_programs 各搜索源（wechat/yyb/offline）、缓存策略与防风控注意事项",
     "mimeType": "text/plain"
   }
 ]

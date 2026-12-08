@@ -83,7 +83,7 @@
   },
   {
     "name": "launch",
-    "description": "独立启动或二跳启动小程序。\n\nappid 必填。已收录 appid 可本地直接启动；未收录 appid 会自动走 two_hop，通过本地跳板小程序下载并打开目标。\nwait_ready=true 会等待目标 devtools.Start + setup；restart_on_failure 可对可恢复失败自动重启一次。\n二跳目标完成后，用 runtime_status 或 package.resolve 查看 active_appid 和本地包来源。\n\nandroid_mode 与 GUI「搜索与打开」的「以安卓模式打开」勾选框是同一个持久开关：默认开启，小程序侧看到 platform=android（用于绕过手机端限制），关掉则恢复 windows。省略该参数时沿用已保存的选择。\n\n支持同账号多小程序并发启动：共享同一个已登录宿主（不重复登录、不互踢），每个会话分配独立调试端口（cdp_port）并支持按小程序独立控制窗口显隐（launch.hide_window 或 set_window_visibility）。",
+    "description": "独立启动或二跳启动小程序。\n\nappid 必填。已收录 appid 可本地直接启动；未收录 appid 会自动走 two_hop，通过本地跳板小程序下载并打开目标。\n强烈建议传 wait_ready=true（默认 false 会立即返回 starting，CDP 尚未就绪）；就绪后已自动建立 CDP 连接并绑定当前 Agent 默认会话，无需手动再调 cdp_connect。restart_on_failure 可对可恢复失败自动重启一次。\n二跳目标完成后，用 runtime_status 或 package.resolve 查看 active_appid 和本地包来源。\n\nandroid_mode 与 GUI「搜索与打开」的「以安卓模式打开」勾选框是同一个持久开关：默认开启，小程序侧看到 platform=android（用于绕过手机端限制），关掉则恢复 windows。省略该参数时沿用已保存的选择。\n\n支持同账号多小程序并发启动：共享同一个已登录宿主（不重复登录、不互踢），每个会话分配独立调试端口（cdp_port）并支持按小程序独立控制窗口显隐（launch.hide_window 或 set_window_visibility）。",
     "inputSchema": {
       "properties": {
         "appid": {
@@ -227,7 +227,7 @@
   },
   {
     "name": "jump_mini_program",
-    "description": "在已运行的小程序内发起跳转；native hook 在 native JSAPI 层改写目标 AppID，无需按钮/坐标/确认弹窗。target_appid 必填（wx+16 位小写十六进制），timeout_ms 默认 20000。跳转成功后 active_appid 切换，CDP 继续路由到新目标。需要先 launch 并 cdp_connect。",
+    "description": "在已运行的小程序内发起跳转；native hook 在 native JSAPI 层改写目标 AppID，无需按钮/坐标/确认弹窗。target_appid 必填（wx+16 位小写十六进制），timeout_ms 默认 20000。跳转成功后 active_appid 切换，CDP 继续路由到新目标。需要先 launch(wait_ready=true)；多小程序并发时可传 session_id 指定源会话，省略时使用当前 Agent 绑定的默认会话。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -312,7 +312,7 @@
   },
   {
     "name": "login_status",
-    "description": "当前选择账号的公开信息；不返回 Cookie、令牌或登录票据。",
+    "description": "检查当前登录账号的公开状态（不返回 Cookie/令牌/票据）。若无在线账号，需提示用户在桌面 GUI「账号」页扫码登录（MCP 无法直接扫码）。",
     "inputSchema": {
       "properties": {},
       "title": "参数",
@@ -983,7 +983,7 @@
   },
   {
     "name": "console.eval",
-    "description": "在页面上下文执行表达式，返回 console 风格的文本渲染与原始类型信息（含 objectId）。适合快速看一个值，不必自己解析 Runtime.evaluate 的返回。",
+    "description": "在页面上下文执行表达式，返回 console 风格的文本渲染与原始类型信息（含 objectId）。适合快速看一个值，不必自己解析 Runtime.evaluate 的返回。\n\n注意：小程序业务对象（wx、__wxConfig、getCurrentPages）位于 iframe[name=appContext] 内而非顶层 window，建议先取 document.querySelector('iframe[name=appContext]')?.contentWindow。",
     "inputSchema": {
       "type": "object",
       "title": "参数",

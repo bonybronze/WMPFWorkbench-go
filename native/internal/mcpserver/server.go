@@ -83,6 +83,30 @@ func retired(name string) string {
 	}
 	return ""
 }
+// ServerInstructions is delivered to MCP clients in the initialize response so
+// a cold-start agent immediately understands the standard workflows, async tool
+// contracts, multi-applet concurrency, and WMPF-specific pitfalls.
+const ServerInstructions = `WMPF 小程序工作台 MCP（微信小程序静态解包 + 动态调试/抓包/路由/Hook/多小程序并发）。
+
+【标准工作流（按需选其一）】
+1. 纯静态源码分析（最快，无需启动小程序）：
+   search_mini_programs(keyword) -> export_mini_program(appid, unpack=true, beautify=true) -> 轮询 export_status(action="status", task_id) -> 审计返回的 unpacked_dir；也可对本地包调用 scan.run / extract_api_surface。
+2. 动态调试 / 抓包 / 路由 / Hook：
+   (1) login_status 确认账号在线（若未登录，提示用户在桌面 GUI「账号」页扫码，MCP 无法直接扫码）。
+   (2) launch(appid, wait_ready=true, hide_window=true) 启动并等待就绪（未收录小程序自动二跳，无需手动配跳板）。
+   (3) 就绪后直接调用 network / route.list / route.navigate / wxapi.list / cloud_capture.list / console.eval / cdp_evaluate / cdp.breakpoint / fetch（launch 就绪后已自动连接 CDP 并绑定当前 Agent，通常无需手动调 cdp_connect）。
+   (4) 分析结束务必调用 close_runtime(session_id) 释放小程序进程。
+3. 多小程序并发 / 多 Agent 协作：
+   - 同账号可同时启动多个不同小程序（共享单宿主，不重复登录、不互踢），各会话独立调试端口，并可通过 set_window_visibility(session_id, hide) 单独实时显隐窗口。
+   - 多 Agent 并发时每个客户端自动隔离默认会话；同一 Agent 同时操作多个小程序时请显式传 session_id。如需复用已运行会话，launch 可传 reuse_if_running=true。
+
+【高频避坑要点】
+- launch 推荐传 wait_ready=true（默认 false 会立即返回 starting，此时 CDP 尚未就绪）。
+- 小程序业务上下文（wx、__wxConfig、getCurrentPages）位于 iframe[name=appContext] 内，不在顶层 window；用 console.eval / cdp_evaluate 时先取 document.querySelector('iframe[name=appContext]')?.contentWindow。
+- 页面跳转优先用 route.list + route.navigate；手机号授权弹窗必须用 confirm_phone_dialog（原生 Views 弹窗，CDP 无法点击）；本 MCP 不提供截图/DOM 点击工具。
+- search_mini_programs 的 wechat/yyb 来源使用真实账号，严禁循环或批量高频调用（防风控）；本机已有包优先用 source="offline"。
+- decrypt_wxapkg 与 export_mini_program 为异步任务，提交后请用 status 轮询完成状态。`
+
 func New(c *core.Service) (*mcp.Server, error) {
 	tools, resources, err := contract.Catalog()
 	if err != nil {
@@ -91,6 +115,7 @@ func New(c *core.Service) (*mcp.Server, error) {
 	// The wechat source only exists when the optional sidecar is installed.
 	wechatReady := c != nil && c.WechatSearchAvailable()
 	s := mcp.NewServer(&mcp.Implementation{Name: "wmpf", Version: "0.1.0-native"}, &mcp.ServerOptions{
+		Instructions: ServerInstructions,
 		HasTools:     true,
 		HasResources: true,
 		InitializedHandler: func(_ context.Context, req *mcp.InitializedRequest) {
