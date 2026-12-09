@@ -78,7 +78,7 @@ func validSessionID(id string) bool {
 
 func recoverableReadyFailure(reason string) bool {
 	switch reason {
-	case "host_timeout", "repeated_reset", "host_reset", "bad_preload", "login_failed", "watchdog", "observer_failed":
+	case "host_timeout", "repeated_reset", "host_reset", "bad_preload", "preload_only", "login_failed", "watchdog", "observer_failed":
 		return true
 	default:
 		return false

@@ -104,35 +104,37 @@ func (c *Client) post(ctx context.Context, session account.Session, path string,
 		return nil, errors.New("启动参数编码失败")
 	}
 	raw := bytes.TrimSuffix(body.Bytes(), []byte{'\n'})
-	req, err := http.NewRequestWithContext(ctx, "POST", c.Endpoint+path, bytes.NewReader(raw))
-	if err != nil {
-		return nil, errors.New("启动请求地址无效")
-	}
-	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
-	nonce, err := rand.Int(rand.Reader, big.NewInt(10000))
-	if err != nil {
-		return nil, errors.New("请求随机数生成失败")
-	}
-	var requestID [8]byte
-	if _, err = rand.Read(requestID[:]); err != nil {
-		return nil, errors.New("请求标识生成失败")
-	}
-	for key, val := range map[string]string{"Content-Type": "application/json", "Cookie": session.Cookie, "User-Agent": "Mozilla/5.0", "Origin": "https://pc.yyb.qq.com", "Referer": "https://pc.yyb.qq.com/", "Ual-Access-Guid": session.Pairs["guid"], "Ual-Access-Openid": session.Pairs["openid"], "Ual-Access-Businessid": business, "Ual-Access-Timestamp": ts, "Ual-Access-Nonce": nonce.String(), "Ual-Access-Requestid": hex.EncodeToString(requestID[:])} {
-		req.Header.Set(key, val)
-	}
-	if key != "" {
-		hash := md5.Sum([]byte(string(raw) + ts + salt + key + nonce.String()))
-		req.Header.Set("Ual-Access-Signature", hex.EncodeToString(hash[:]))
-	}
 	// The app-store endpoints are slow and flaky (observed 8-17s per call, with
-	// occasional timeouts). Retry transport failures and 5xx with a fresh body
-	// and nonce — a timeout must not fail the whole launch. Business errors
+	// occasional timeouts/EOF on stale keep-alive sockets). Retry transport
+	// failures and 5xx with a fresh request, nonce, and closed connection — a
+	// transient EOF/timeout must not fail the whole launch. Business errors
 	// (4xx / non-zero code) are returned immediately: retrying them is useless.
 	var res *http.Response
+	var err error
 	for attempt := 0; attempt < 3; attempt++ {
+		req, rerr := http.NewRequestWithContext(ctx, "POST", c.Endpoint+path, bytes.NewReader(raw))
+		if rerr != nil {
+			return nil, errors.New("启动请求地址无效")
+		}
+		req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
 		if attempt > 0 {
-			req.Body = io.NopCloser(bytes.NewReader(raw))
-			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(raw)), nil }
+			req.Close = true
+		}
+		ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
+		nonce, nerr := rand.Int(rand.Reader, big.NewInt(10000))
+		if nerr != nil {
+			return nil, errors.New("请求随机数生成失败")
+		}
+		var requestID [8]byte
+		if _, nerr = rand.Read(requestID[:]); nerr != nil {
+			return nil, errors.New("请求标识生成失败")
+		}
+		for hk, hv := range map[string]string{"Content-Type": "application/json", "Cookie": session.Cookie, "User-Agent": "Mozilla/5.0", "Origin": "https://pc.yyb.qq.com", "Referer": "https://pc.yyb.qq.com/", "Ual-Access-Guid": session.Pairs["guid"], "Ual-Access-Openid": session.Pairs["openid"], "Ual-Access-Businessid": business, "Ual-Access-Timestamp": ts, "Ual-Access-Nonce": nonce.String(), "Ual-Access-Requestid": hex.EncodeToString(requestID[:])} {
+			req.Header.Set(hk, hv)
+		}
+		if key != "" {
+			hash := md5.Sum([]byte(string(raw) + ts + salt + key + nonce.String()))
+			req.Header.Set("Ual-Access-Signature", hex.EncodeToString(hash[:]))
 		}
 		res, err = c.HTTP.Do(req)
 		if err == nil && res.StatusCode < 500 {
@@ -515,6 +517,19 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 	return out, nil
 }
 
+func (c *Client) getCachedListing(id string) (Listing, bool) {
+	c.listingMu.Lock()
+	defer c.listingMu.Unlock()
+	if c.listingCache == nil {
+		return Listing{}, false
+	}
+	entry, ok := c.listingCache[id]
+	if !ok || time.Since(entry.at) >= listingCacheTTL {
+		return Listing{}, false
+	}
+	return entry.row, true
+}
+
 func (c *Client) putListingCache(id string, row Listing) {
 	c.listingMu.Lock()
 	defer c.listingMu.Unlock()
@@ -542,15 +557,26 @@ func (c *Client) mint(ctx context.Context, id, entry, dest string, freshTicket, 
 	if err != nil {
 		return nil, err
 	}
-	detail, err := c.post(ctx, session, "/pc_yyb_client/pcyyb_get_app_detail", map[string]any{"env_info": map[string]any{"guid": session.Pairs["guid"], "media_channel": "2100100018"}, "pkg_name": id}, "pc_yyb", "", "")
-	if err != nil {
-		return nil, err
-	}
 	var info map[string]any
-	for _, v := range object(object(detail["data"])["apps"]) {
-		if candidate := object(v); candidate["pkg_name"] == id {
-			info = candidate
-			break
+	if cached, ok := c.getCachedListing(id); ok && cached.Listed && len(cached.Detail) > 0 {
+		info = cached.Detail
+	} else {
+		detail, err := c.post(ctx, session, "/pc_yyb_client/pcyyb_get_app_detail", map[string]any{"env_info": map[string]any{"guid": session.Pairs["guid"], "media_channel": "2100100018"}, "pkg_name": id}, "pc_yyb", "", "")
+		if err != nil {
+			return nil, err
+		}
+		for _, v := range object(object(detail["data"])["apps"]) {
+			if candidate := object(v); candidate["pkg_name"] == id {
+				info = candidate
+				break
+			}
+		}
+		if info != nil && integer(info["status"]) == 1 {
+			kind := integer(info["game_type"])
+			if kind == 2 || kind == 3 {
+				appName, _ := info["app_name"].(string)
+				c.putListingCache(id, Listing{AppID: id, State: "listed", Listed: true, AppName: appName, GameType: kind, Detail: info})
+			}
 		}
 	}
 	if info == nil {
