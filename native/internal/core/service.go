@@ -85,15 +85,30 @@ func recoverableReadyFailure(reason string) bool {
 	}
 }
 
-func (s *Service) launchListing(ctx context.Context, target string) (launch.Listing, bool) {
+func (s *Service) launchListing(ctx context.Context, target string, forceTwoHop bool) (launch.Listing, bool, string) {
+	if !app.AppID.MatchString(target) {
+		return launch.Listing{AppID: target, State: "invalid", Reason: "appid 格式不合法"}, false, ""
+	}
+	if forceTwoHop {
+		return launch.Listing{AppID: target, State: "unlisted", Reason: "调用方显式指定 force_two_hop=true"}, true, "force_two_hop"
+	}
 	if s.Listing == nil {
-		return launch.Listing{AppID: target, State: "listed", Listed: true}, false
+		return launch.Listing{AppID: target, State: "listed", Listed: true}, false, ""
 	}
 	row, err := s.Listing(ctx, target)
 	if err != nil || row.State == "invalid" {
-		return launch.Listing{AppID: target, State: "invalid"}, false
+		// Transient YingYongBao network/EOF errors must not block valid launches
+		// when a bridge_appid is configured: automatically fall back to two-hop.
+		if s.BridgeAppID != "" && app.AppID.MatchString(s.BridgeAppID) {
+			reason := "应用宝详情校验瞬时失败，已自动降级二跳"
+			if err != nil {
+				reason += ": " + err.Error()
+			}
+			return launch.Listing{AppID: target, State: "unlisted", Reason: reason}, true, reason
+		}
+		return launch.Listing{AppID: target, State: "invalid", Reason: fmt.Sprint(err)}, false, ""
 	}
-	return row, row.State == "unlisted"
+	return row, row.State == "unlisted", ""
 }
 
 func (s *Service) activeAppID() string {
@@ -1501,7 +1516,38 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		switch str(args, "action") {
 		case "start":
 			id := s.appIDForArgs(ctx, args)
-			return s.Jobs.Start(wxapkg.Options{AppID: id, OutDir: str(args, "out_dir"), Version: str(args, "version"), Source: str(args, "source"), Restore: boolean(args, "restore"), Pretty: boolean(args, "pretty"), Timeout: integer(args, "timeout")}), nil
+			started := s.Jobs.Start(wxapkg.Options{AppID: id, OutDir: str(args, "out_dir"), Version: str(args, "version"), Source: str(args, "source"), Restore: boolean(args, "restore"), Pretty: boolean(args, "pretty"), Timeout: integer(args, "timeout")})
+			if !boolean(args, "wait") {
+				return started, nil
+			}
+			taskID := str(started, "task_id")
+			if taskID == "" || started["ok"] != true {
+				return started, nil
+			}
+			waitSec := integer(args, "wait_timeout_sec")
+			if waitSec <= 0 {
+				waitSec = 30
+			}
+			if waitSec > 90 {
+				waitSec = 90
+			}
+			deadline := time.Now().Add(time.Duration(waitSec) * time.Second)
+			for {
+				st := s.Jobs.Status(taskID)
+				state := strings.ToLower(str(st, "state"))
+				if state == "succeeded" || state == "completed" || state == "failed" || state == "cancelled" || state == "error" {
+					return st, nil
+				}
+				if time.Now().After(deadline) {
+					st["wait_timed_out"] = true
+					return st, nil
+				}
+				select {
+				case <-ctx.Done():
+					return st, nil
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
 		case "status":
 			return s.Jobs.Status(str(args, "task_id")), nil
 		case "list":
@@ -1610,12 +1656,13 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 				}
 			}
 		}
-		listing, twoHop := s.launchListing(ctx, target)
+		listing, twoHop, fallbackReason := s.launchListing(ctx, target, boolean(args, "force_two_hop"))
 		if listing.State == "invalid" {
-			return map[string]any{"ok": false, "grade": "blocked", "reason": "应用宝详情校验失败", "listing_state": "invalid"}, nil
+			return map[string]any{"ok": false, "grade": "blocked", "reason": "应用宝详情校验失败", "listing_state": "invalid", "detail": listing.Reason}, nil
 		}
 		launchAppID := target
 		hop := twoHopSession{RequestedAppID: target, LauncherAppID: target, ListingState: listing.State}
+		_ = fallbackReason
 		if twoHop {
 			if s.BridgeAppID == "" || !app.AppID.MatchString(s.BridgeAppID) {
 				return map[string]any{"ok": false, "grade": "blocked",
@@ -1813,6 +1860,30 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		s.cleanupFailedSession(secondSID)
 		return withReason(ready, err)
 	case "close_runtime":
+		if boolean(args, "all") {
+			if s.Runtime == nil {
+				return map[string]any{"ok": true, "closed_count": 0, "idle_hosts_stopped": 0}, nil
+			}
+			closed := 0
+			for _, row := range s.Sessions() {
+				st := str(row, "state")
+				if st == "closed" || st == "error" {
+					continue
+				}
+				if id := str(row, "session_id"); id != "" {
+					if wc, ok := s.Runtime.(interface{ SetSessionKeepHostWarm(string, bool) }); ok {
+						wc.SetSessionKeepHostWarm(id, false)
+					}
+					_, _ = s.closeSessionResources(ctx, id)
+					closed++
+				}
+			}
+			idleStopped := 0
+			if wc, ok := s.Runtime.(interface{ ShutdownIdleHosts(context.Context) int }); ok {
+				idleStopped = wc.ShutdownIdleHosts(ctx)
+			}
+			return map[string]any{"ok": true, "closed_count": closed, "idle_hosts_stopped": idleStopped}, nil
+		}
 		sid := str(args, "session_id")
 		if !validSessionID(sid) {
 			return map[string]any{"ok": false, "session_id": "", "state": "unknown", "reason": "session_id 无效"}, nil
@@ -1820,7 +1891,17 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		if s.Runtime == nil {
 			return map[string]any{"ok": false, "session_id": sid, "state": "unknown", "reason": "找不到此会话"}, nil
 		}
-		return s.closeSessionResources(ctx, sid)
+		keepWarm := boolean(args, "keep_host_warm")
+		if wc, ok := s.Runtime.(interface{ SetSessionKeepHostWarm(string, bool) }); ok {
+			wc.SetSessionKeepHostWarm(sid, keepWarm)
+		}
+		res, err := s.closeSessionResources(ctx, sid)
+		if err == nil && keepWarm {
+			if m, ok := res.(map[string]any); ok {
+				m["host_kept_warm"] = true
+			}
+		}
+		return res, err
 	case "set_window_visibility":
 		hide, ok := args["hide"].(bool)
 		if !ok {
@@ -2112,6 +2193,10 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		return s.appletInspect(ctx, args)
 	case "applet.act":
 		return s.appletAct(ctx, args)
+	case "applet.batch":
+		return s.appletBatch(ctx, args)
+	case "applet.recon":
+		return s.appletRecon(ctx, args)
 	case "applet.screenshot":
 		return s.appletScreenshot(ctx, args)
 	case "applet.trace":

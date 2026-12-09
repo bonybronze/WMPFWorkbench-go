@@ -321,7 +321,7 @@ func summarizeActParams(args map[string]any) map[string]any {
 func (s *Service) appletAct(ctx context.Context, args map[string]any) (any, error) {
 	conn, ws, sid, appid := s.resolveAutomationTarget(ctx, args)
 	if conn == nil {
-		return notConnected(), nil
+		return s.sessionUnavailableResponse(sid), nil
 	}
 	auto := s.automationFor(ws, conn)
 
@@ -610,6 +610,20 @@ func (s *Service) appletAct(ctx context.Context, args map[string]any) (any, erro
 	}
 	if errMsg != "" {
 		resp["error"] = errMsg
+	}
+	afterMode := strings.ToLower(strings.TrimSpace(str(args, "after")))
+	if ok && afterMode != "" && afterMode != "none" {
+		switch afterMode {
+		case "light", "ui", "full":
+			if ins, ierr := s.appletInspect(ctx, map[string]any{"session_id": sid, "depth": afterMode}); ierr == nil {
+				resp["after_inspect"] = ins
+			}
+		case "screenshot":
+			shotArgs := map[string]any{"session_id": sid, "mode": "window", "grid": boolean(args, "grid")}
+			if sh, serr := s.appletScreenshot(ctx, shotArgs); serr == nil {
+				resp["after_screenshot"] = sh
+			}
+		}
 	}
 	return resp, nil
 }

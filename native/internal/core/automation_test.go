@@ -192,4 +192,29 @@ func TestNetworkOfflineQueryAndCaseInsensitiveType(t *testing.T) {
 	if res2.(map[string]any)["code"] != "not_connected" {
 		t.Fatalf("expected not_connected without target, got %+v", res2)
 	}
+
+	// Offline summary must deduplicate endpoints and strip analytics noise.
+	res3, err := svc.network.Call(context.Background(), svc, map[string]any{
+		"action":     "summary",
+		"session_id": "sess-b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sm := res3.(map[string]any)
+	if sm["ok"] != true || sm["unique_endpoints"] != 1 || sm["filtered_noise_requests"] != 1 {
+		t.Fatalf("unexpected offline summary: %+v", sm)
+	}
+}
+
+func TestDrawCoordinateGridAndBitmapTag(t *testing.T) {
+	img := image.NewRGBA(image.Rect(0, 0, 420, 620))
+	drawCoordinateGrid(img, 100)
+	drawBitmapTag(img, 20, 40, "@e12", color.RGBA{R: 230, G: 57, B: 70, A: 255})
+	if px := img.RGBAAt(100, 150); px.B == 0 {
+		t.Fatalf("expected cyan grid line at (100,150), got %+v", px)
+	}
+	if px := img.RGBAAt(21, 41); px.R == 0 {
+		t.Fatalf("expected red tag background at (21,41), got %+v", px)
+	}
 }

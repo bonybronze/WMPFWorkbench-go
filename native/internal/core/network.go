@@ -138,7 +138,7 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 			strings.TrimSpace(str(args, "request_id")) != "" ||
 			boolArg(args, "all")
 		switch action {
-		case "list", "search":
+		case "list", "search", "summary":
 			if !hasTarget {
 				return map[string]any{"ok": false, "code": "not_connected", "error": "先调用 cdp_connect（或传 session_id/appid 查询历史抓包）"}, nil
 			}
@@ -171,6 +171,8 @@ func (n *NetworkTool) Call(ctx context.Context, svc *Service, args map[string]an
 	switch action {
 	case "list":
 		return n.list(ctx, conn, store, args)
+	case "summary":
+		return n.summary(ctx, conn, store, args)
 	case "get":
 		return n.get(ctx, svc, store, args)
 	case "search":
@@ -433,6 +435,46 @@ func (n *NetworkTool) list(ctx context.Context, conn *cdp.Session, store *netdb.
 	}
 	n.mu.Unlock()
 	return out, nil
+}
+
+func (n *NetworkTool) summary(ctx context.Context, conn *cdp.Session, store *netdb.Store, args map[string]any) (any, error) {
+	curSession, curAppID := n.activeContext()
+	session := strings.TrimSpace(str(args, "session_id"))
+	appid := strings.TrimSpace(str(args, "appid"))
+	if conn != nil {
+		if session == "" && appid == "" {
+			session = curSession
+			appid = curAppID
+		}
+		n.collect(ctx, conn, store, curSession)
+	}
+	store.Flush(2 * time.Second)
+	maxEp := integer(args, "limit")
+	if maxEp <= 0 || maxEp > 200 {
+		maxEp = 50
+	}
+	recs, total, err := store.List(ctx, netdb.Query{
+		SessionID:   session,
+		AppID:       appid,
+		URLContains: str(args, "url_contains"),
+		Method:      str(args, "method"),
+		Type:        str(args, "type"),
+		SinceMS:     int64(integer(args, "since_ms")),
+		UntilMS:     int64(integer(args, "until_ms")),
+		Limit:       1000,
+		Desc:        true,
+	})
+	if err != nil {
+		return map[string]any{"ok": false, "error": err.Error()}, nil
+	}
+	endpoints, filtered := summarizeBusinessEndpoints(recs, boolArg(args, "include_noise"), maxEp)
+	return map[string]any{
+		"ok":                      true,
+		"total_captured":          total,
+		"filtered_noise_requests": filtered,
+		"unique_endpoints":        len(endpoints),
+		"endpoints":               endpoints,
+	}, nil
 }
 
 func (n *NetworkTool) get(ctx context.Context, svc *Service, store *netdb.Store, args map[string]any) (any, error) {

@@ -123,6 +123,7 @@ type session struct {
 	host                                           *sharedHost
 	accountKey                                     string
 	routedAppIDs                                   []string
+	keepHostWarm                                   bool
 }
 
 func New(p app.Paths, cfg *config.Store, a *account.Client) *Manager {

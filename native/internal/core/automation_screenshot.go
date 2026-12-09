@@ -112,6 +112,9 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 	if conn == nil && sid == "" {
 		return notConnected(), nil
 	}
+	if conn == nil && sid != "" && s.sessionHWND(sid) == 0 {
+		return s.sessionUnavailableResponse(sid), nil
+	}
 
 	// Acquire per-shared-host screenshot semaphore so concurrent agents never spike GPU/RAM.
 	if wc, ok := s.Runtime.(windowHostController); ok && sid != "" {
@@ -139,6 +142,7 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 		maxWidth = 960
 	}
 	annotate := boolean(args, "annotate")
+	drawGrid := boolean(args, "grid")
 	returnB64 := boolean(args, "return_base64")
 
 	var img *image.RGBA
@@ -195,7 +199,17 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 		img = rgba
 	}
 
-	// Optional Set-of-Mark annotation boxes for recent @eN elements.
+	// Compute image luma stats on the raw captured frame before adding visual overlays
+	// so non_blank strictly reflects real mini-program content, not our grid/boxes.
+	mean, std, nonZeroRatio, nonBlank := computeImageStats(img)
+
+	// Optional coordinate ruler grid (100px steps in original window coordinates)
+	// so vision agents can read exact (x, y) for tap_xy(coord_space="window") with 0 guesswork.
+	if drawGrid {
+		drawCoordinateGrid(img, 100)
+	}
+
+	// Optional Set-of-Mark annotation boxes + @eN tags for recent elements.
 	annotatedCount := 0
 	if annotate {
 		auto := s.automationFor(ws, conn)
@@ -211,11 +225,41 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 				ox += 7
 			}
 			drawAnnotationBox(img, int(ox), int(oy), int(r.W), int(r.H), red)
+			drawBitmapTag(img, int(ox)+2, int(oy)+2, r.Ref, red)
 			annotatedCount++
 		}
 	}
 
-	mean, std, nonZeroRatio, nonBlank := computeImageStats(img)
+	// Detect active page-frame content bounding box (helps agents avoid blank margin in wide windows).
+	var contentRect map[string]any
+	if conn != nil {
+		var pfRect struct {
+			OK bool    `json:"ok"`
+			X  float64 `json:"x"`
+			Y  float64 `json:"y"`
+			W  float64 `json:"w"`
+			H  float64 `json:"h"`
+		}
+		if err := evalJSON(ctx, conn, 0, `(() => {
+  const f = document.querySelector('iframe[name=appContext]');
+  const aw = (f && f.contentWindow) || window;
+  const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
+  const top = pages.length ? pages[pages.length - 1] : null;
+  const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
+  let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : document.querySelector('iframe.page_frame');
+  if (!pf) return { ok: false };
+  const r = pf.getBoundingClientRect();
+  if (r.width < 10 || r.height < 10) return { ok: false };
+  return { ok: true, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+})()`, false, &pfRect); err == nil && pfRect.OK {
+			ox := pfRect.X
+			if actualMode == "window" {
+				ox += 7
+			}
+			contentRect = map[string]any{"x": int(ox), "y": int(pfRect.Y), "w": int(pfRect.W), "h": int(pfRect.H)}
+		}
+	}
+
 	scaled, scale := downscaleRGBA(img, maxWidth)
 
 	var buf bytes.Buffer
@@ -262,6 +306,10 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 		"luma_std":        std,
 		"non_zero_ratio":  nonZeroRatio,
 		"annotated_count": annotatedCount,
+		"grid_overlay":    drawGrid,
+	}
+	if contentRect != nil {
+		out["content_rect"] = contentRect
 	}
 	if hwnd > 0 {
 		out["window_hwnd"] = hwnd
@@ -396,4 +444,98 @@ func (s *Service) actSwipe(ctx context.Context, conn *cdp.Session, sid string, a
 	}
 	_, _ = conn.Send(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": x2, "y": y2, "button": "left", "buttons": 0, "clickCount": 1}, "")
 	return map[string]any{"ok": true, "coord_space": "webview", "input_mode": "cdp", "duration_ms": dur}, nil
+}
+
+// 3x5 compact pixel font for crisp zero-dependency coordinate & @eN labels.
+var miniGlyphs = map[rune][5]uint8{
+	'0': {0b111, 0b101, 0b101, 0b101, 0b111},
+	'1': {0b010, 0b110, 0b010, 0b010, 0b111},
+	'2': {0b111, 0b001, 0b111, 0b100, 0b111},
+	'3': {0b111, 0b001, 0b111, 0b001, 0b111},
+	'4': {0b101, 0b101, 0b111, 0b001, 0b001},
+	'5': {0b111, 0b100, 0b111, 0b001, 0b111},
+	'6': {0b111, 0b100, 0b111, 0b101, 0b111},
+	'7': {0b111, 0b001, 0b001, 0b010, 0b010},
+	'8': {0b111, 0b101, 0b111, 0b101, 0b111},
+	'9': {0b111, 0b101, 0b111, 0b001, 0b111},
+	'e': {0b000, 0b111, 0b111, 0b100, 0b111},
+	'h': {0b100, 0b100, 0b111, 0b101, 0b101},
+	'@': {0b111, 0b101, 0b111, 0b100, 0b111},
+}
+
+func drawBitmapTag(img *image.RGBA, x, y int, label string, bg color.RGBA) {
+	if img == nil || label == "" {
+		return
+	}
+	scale := 2
+	charW := 4 * scale
+	pad := 2
+	boxW := len(label)*charW + pad*2
+	boxH := 5*scale + pad*2
+	b := img.Bounds()
+	for yy := y; yy < y+boxH; yy++ {
+		if yy < b.Min.Y || yy >= b.Max.Y {
+			continue
+		}
+		for xx := x; xx < x+boxW; xx++ {
+			if xx < b.Min.X || xx >= b.Max.X {
+				continue
+			}
+			img.SetRGBA(xx, yy, bg)
+		}
+	}
+	white := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	cx := x + pad
+	for _, ch := range strings.ToLower(label) {
+		g, ok := miniGlyphs[ch]
+		if ok {
+			for row := 0; row < 5; row++ {
+				for col := 0; col < 3; col++ {
+					if (g[row]>>(2-col))&1 == 1 {
+						for dy := 0; dy < scale; dy++ {
+							for dx := 0; dx < scale; dx++ {
+								px, py := cx+col*scale+dx, y+pad+row*scale+dy
+								if px >= b.Min.X && px < b.Max.X && py >= b.Min.Y && py < b.Max.Y {
+									img.SetRGBA(px, py, white)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		cx += charW
+	}
+}
+
+func drawCoordinateGrid(img *image.RGBA, step int) {
+	if img == nil || step < 20 {
+		return
+	}
+	b := img.Bounds()
+	blendPixel := func(x, y int, cr, cg, cb uint8) {
+		if x < b.Min.X || x >= b.Max.X || y < b.Min.Y || y >= b.Max.Y {
+			return
+		}
+		orig := img.RGBAAt(x, y)
+		img.SetRGBA(x, y, color.RGBA{
+			R: uint8((int(orig.R)*2 + int(cr)) / 3),
+			G: uint8((int(orig.G)*2 + int(cg)) / 3),
+			B: uint8((int(orig.B)*2 + int(cb)) / 3),
+			A: 255,
+		})
+	}
+	tagBG := color.RGBA{R: 20, G: 90, B: 140, A: 255}
+	for x := step; x < b.Dx(); x += step {
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			blendPixel(b.Min.X+x, y, 0, 180, 255)
+		}
+		drawBitmapTag(img, b.Min.X+x+2, b.Min.Y+4, fmt.Sprintf("%d", x), tagBG)
+	}
+	for y := step; y < b.Dy(); y += step {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			blendPixel(x, b.Min.Y+y, 0, 180, 255)
+		}
+		drawBitmapTag(img, b.Min.X+4, b.Min.Y+y+2, fmt.Sprintf("%d", y), tagBG)
+	}
 }

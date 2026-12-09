@@ -119,7 +119,15 @@ func (s *Service) exportStatus(args map[string]any) (any, error) {
 	case "list":
 		return map[string]any{"ok": true, "items": s.Exports.List(integer(args, "limit"))}, nil
 	default:
-		return s.Exports.Status(id), nil
+		res := s.Exports.Status(id)
+		if res["ok"] != true && id != "" && s.Jobs != nil {
+			if jst := s.Jobs.Status(id); jst != nil && jst["ok"] == true {
+				jst["task_source"] = "decrypt_wxapkg"
+				jst["note"] = "该 task_id 属于 decrypt_wxapkg 任务，已自动代理返回进度（后续可直接调 decrypt_wxapkg(action=\"status\")）"
+				return jst, nil
+			}
+		}
+		return res, nil
 	}
 }
 

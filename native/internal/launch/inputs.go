@@ -41,6 +41,13 @@ type recentRefresh struct {
 	at         time.Time
 }
 
+type cachedListing struct {
+	row Listing
+	at  time.Time
+}
+
+const listingCacheTTL = 10 * time.Minute
+
 type Client struct {
 	Session         func(context.Context) (account.Session, error)
 	HTTP            *http.Client
@@ -48,6 +55,8 @@ type Client struct {
 	refreshMu       sync.Mutex
 	refreshInFlight map[string]*refreshFlight
 	recentRefreshes map[string]recentRefresh
+	listingMu       sync.Mutex
+	listingCache    map[string]cachedListing
 }
 
 func New(a *account.Client) *Client {
@@ -445,6 +454,14 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 	if !app.AppID.MatchString(id) {
 		return out, errors.New("appid 不合法")
 	}
+	c.listingMu.Lock()
+	if c.listingCache != nil {
+		if entry, ok := c.listingCache[id]; ok && time.Since(entry.at) < listingCacheTTL {
+			c.listingMu.Unlock()
+			return entry.row, nil
+		}
+	}
+	c.listingMu.Unlock()
 	if c.Session == nil {
 		return out, errors.New("登录服务尚未配置")
 	}
@@ -468,6 +485,7 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 	if len(apps) == 0 {
 		out.State = "unlisted"
 		out.Reason = "应用宝详情未返回小程序列表"
+		c.putListingCache(id, out)
 		return out, nil
 	}
 	for _, v := range apps {
@@ -479,6 +497,7 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 	if info == nil {
 		out.State = "unlisted"
 		out.Reason = "应用宝详情未返回目标小程序"
+		c.putListingCache(id, out)
 		return out, nil
 	}
 	out.Detail = info
@@ -492,7 +511,17 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 	} else {
 		out.Reason = fmt.Sprintf("status=%d game_type=%d 不支持直启，允许二跳", status, out.GameType)
 	}
+	c.putListingCache(id, out)
 	return out, nil
+}
+
+func (c *Client) putListingCache(id string, row Listing) {
+	c.listingMu.Lock()
+	defer c.listingMu.Unlock()
+	if c.listingCache == nil {
+		c.listingCache = map[string]cachedListing{}
+	}
+	c.listingCache[id] = cachedListing{row: row, at: time.Now()}
 }
 
 // MintLaunch prepares everything needed to start the runtime except the one-time

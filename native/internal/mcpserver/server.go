@@ -86,27 +86,30 @@ func retired(name string) string {
 // ServerInstructions is delivered to MCP clients in the initialize response so
 // a cold-start agent immediately understands the standard workflows, async tool
 // contracts, multi-applet concurrency, and WMPF-specific pitfalls.
-const ServerInstructions = `WMPF 小程序工作台 MCP（微信小程序静态解包 + 动态调试/抓包/路由/Hook/多小程序并发）。
+const ServerInstructions = `WMPF 小程序工作台 MCP（微信小程序静态解包 + 动态调试/抓包/路由/Hook/多小程序并发/高吞吐自动化）。
 
-【标准工作流（按需选其一）】
+【高效率标准工作流（优先用复合原语减少轮次）】
 1. 纯静态源码分析（最快，无需启动小程序）：
-   search_mini_programs(keyword) -> export_mini_program(appid, unpack=true, beautify=true) -> 轮询 export_status(action="status", task_id) -> 审计返回的 unpacked_dir；也可对本地包调用 scan.run / extract_api_surface。
+   search_mini_programs(keyword) -> export_mini_program(appid, unpack=true, beautify=true) -> 轮询 export_status(action="status", task_id) -> 审计返回的 unpacked_dir；对本机已有/运行态包可直接 decrypt_wxapkg(action="start", wait=true) 一步等待解密完成。
 2. 动态自动化调试 / 交互 / 抓包 / Hook：
-   (1) login_status 确认账号在线（若未登录，提示用户在桌面 GUI「账号」页扫码，MCP 无法直接扫码）。
-   (2) launch(appid, wait_ready=true, hide_window=true) 启动并等待就绪（未收录小程序自动二跳，无需手动配跳板；默认已开启反调试免疫）。
-   (3) 优先使用高层自动化闭环：applet.inspect(depth="light"|"ui") 识别渲染类型/框架/页面栈与 @eN 交互控件 -> applet.act(tap/input/scroll/tap_xy/swipe/navigate/back/set_data/set_dialog_policy/mock_location) 执行动作并直接拿到降噪后的「因果证据包（路由变化 + data_diff + 本次新触发业务请求/wxapi/云函数 + 弹窗）」；需查看完整原生窗口画面（含标题栏/弹窗/Canvas/WebView）调 applet.screenshot(mode="window")，其像素坐标与 applet.act(tap_xy, coord_space="window") 1:1 对齐；结束后可调 applet.trace 导出复现轨迹。
-   (4) 深度逆向可随时配合 network / fetch / cdp.breakpoint / wxapi.replay / cloud_capture.replay（launch 就绪后已自动连接 CDP 并绑定当前 Agent，无需手动调 cdp_connect）。
-   (5) 分析结束务必调用 close_runtime(session_id) 释放小程序进程。
+   (1) login_status 确认账号在线（若未登录，提示用户在桌面 GUI「账号」页扫码）。
+   (2) launch(appid, wait_ready=true, hide_window=true) 启动并等待就绪（内置应用宝 10 分钟缓存与瞬断自动二跳降级；默认已开启反调试免疫与 CDP 自动绑定）。
+   (3) 一键侦察：首步推荐调 applet.recon()，单次返回「运行态 + @eN 控件 + 能力矩阵 + L0/L1/L2 源码就绪度 + 去重业务 API 端点汇总」。
+   (4) 高吞吐交互：
+       - 多步确定性流程直接用 applet.batch(steps=[...], after="ui"|"light"|"screenshot") 单次原子跑完并汇总因果证据；
+       - 单步交互用 applet.act(..., after="ui"|"screenshot") 把动作与下一步观察合并成 1 轮（@eN 绑定活 DOM 节点，防广告异步插屏偏移）；
+       - 小游戏/Canvas/原生弹窗用 applet.screenshot(mode="window", grid=true|annotate=true) 获取带 100px 坐标标尺与 content_rect 的完整窗口截图，配合 applet.act(action="tap_xy", coord_space="window") 1:1 精准点击；
+       - 抓包汇总优先用 network(action="summary")（自动去重与过滤噪声，支持会话关闭后传 session_id 离线查库）；结束后可调 applet.trace(action="export") 导出复现轨迹。
+   (5) 资源清理：连续切换测试多个小程序时，关闭前一个可传 close_runtime(session_id, keep_host_warm=true) 保持已登录宿主热保活（下一个小程序约 2.8s 秒启，提速 10x+）；全部结束务必调用 close_runtime(all=true) 或不带 keep_host_warm 彻底释放零残留。
 3. 多小程序并发 / 多 Agent 协作：
-   - 同账号可同时启动多个不同小程序（共享单宿主，不重复登录、不互踢），各会话独立调试端口，并可通过 set_window_visibility(session_id, hide) 单独实时显隐窗口。
+   - 同账号可同时启动多个不同小程序（共享单宿主，不重复登录、不互踢），各会话独立调试端口并支持 set_window_visibility(session_id, hide) 独立实时显隐。
    - 多 Agent 并发时每个客户端自动隔离默认会话；同一 Agent 同时操作多个小程序时请显式传 session_id。如需复用已运行会话，launch 可传 reuse_if_running=true。
 
 【高频避坑要点】
-- launch 推荐传 wait_ready=true（默认 false 会立即返回 starting，此时 CDP 尚未就绪）。
+- launch 推荐传 wait_ready=true；连续测试多款小程序用 close_runtime(session_id, keep_host_warm=true) 可省去 30s+ 重复冷启动。
 - 小程序业务上下文（wx、__wxConfig、getCurrentPages）位于 iframe[name=appContext] 内，不在顶层 window；用 console.eval / cdp_evaluate 时先取 document.querySelector('iframe[name=appContext]')?.contentWindow。
-- 交互动作优先用 applet.inspect + applet.act（自动定位栈顶活跃渲染帧、穿透 Shadow DOM、附带因果证据包）；需要操作原生标题栏/返回键/弹窗/Canvas 时使用 applet.screenshot(mode="window") + applet.act(action="tap_xy", coord_space="window")；手机号授权原生弹窗也可直接用 confirm_phone_dialog。
-- search_mini_programs 的 wechat/yyb 来源使用真实账号，严禁循环或批量高频调用（防风控）；本机已有包优先用 source="offline"。
-- decrypt_wxapkg 与 export_mini_program 为异步任务，提交后请用 status 轮询完成状态。`
+- decrypt_wxapkg 进度查询可直接传 wait=true 或调 decrypt_wxapkg(action="status", task_id=...)（不要盲轮询）。
+- search_mini_programs 的 wechat/yyb 来源使用真实账号，严禁循环或批量高频调用（防风控）；本机已有包优先用 source="offline"。`
 
 func New(c *core.Service) (*mcp.Server, error) {
 	tools, resources, err := contract.Catalog()

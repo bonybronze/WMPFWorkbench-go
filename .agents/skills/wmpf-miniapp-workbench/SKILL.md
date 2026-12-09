@@ -61,18 +61,14 @@ description: >-
 - 首次冷启动约 25~35 秒，同账号后续热启动约 3~5 秒；未收录小程序会自动走 `two_hop`（跳板二跳），无需手动配置跳板。
 - 就绪后（`state == "debug_ready"`），**后端已自动建立 CDP 连接、安装捕获 Hook 并绑定当前 Agent 的默认会话**，直接调用后续工具即可，无需手动调用 `cdp_local_targets` / `cdp_connect`。
 
-### Step 3：开展自动化交互与分析（高层闭环 + 深度逆向）
-- **分层观察 (`applet.inspect`)**：
-  - 先调 `applet.inspect({ depth: "light" })`（<500 tokens）看清 `renderer_type`（`webview`/`webview-h5`/`skyline`/`canvas`）、`framework`（`native`/`uni-app`/`taro`）、页面栈与状态摘要；
-  - 需要点击/输入时调 `applet.inspect({ depth: "ui" })` 获取栈顶活跃页（含 Shadow DOM 与 `<web-view>` H5）的 `@eN`/`@hN` 可交互元素。
-- **双轨动作 + 因果证据包 (`applet.act`)**：
-  - **渲染层主轨道**（通吃 native/uni-app/taro/`open-type` 按钮）：`tap`、`input`、`scroll`、`tap_xy`（`coord_space="window"` 可直接点中 `flue.dll` 原生标题栏/返回键/弹窗及 WebView/Canvas）、`swipe`；
-  - **逻辑层与门槛轨道**：`navigate`、`back`、`set_data`、`invoke_handler`、`set_dialog_policy`（按会话隔离）、`mock_location`（虚拟定位）、`clear_storage`、`wait`；
-  - 每次 `applet.act` 自动返回降噪后的 **`causal_trace`**（路由变化、`data_diff`、本次新触发的业务请求/`wxapi`/云函数、弹窗与报错），一步顶四步。
-- **完整窗口截屏 (`applet.screenshot`)**：
-  - `applet.screenshot({ mode: "window", annotate: true })` 截取完整原生窗口（含 `flue.dll` 标题栏/弹窗 + WebView/Canvas，隐藏窗口亦支持无闪烁截屏），坐标与 `applet.act({ action: "tap_xy", coord_space: "window" })` 1:1 对齐。
-- **操作轨迹导出 (`applet.trace`)**：随时 `list`/`export` 复现步骤与关联 `request_ids`。
-- **深度抓包/改包/断点**：`network`、`fetch`、`wxapi.list`/`replay`、`cloud_capture.list`/`replay`、`console.eval`、`cdp_scripts`、`cdp.breakpoint`（默认开启反调试免疫 `setSkipAllPauses`，设断点自动解除并带超时保护）。
+### Step 3：开展高吞吐自动化交互与分析（复合闭环 + 深度逆向）
+- **一键冷启侦察 (`applet.recon`)**：首步直接调 `applet.recon()`，单次拿齐运行态 + `@eN` 控件 + 能力矩阵 + L0/L1/L2 源码就绪度 + 静态 `page_map` + 去重业务 API 端点（替代 5 次串行调用）。
+- **分层观察 (`applet.inspect`)**：按需用 `depth="light"` / `depth="ui"`（`@eN` 已绑定活 DOM 节点，自动抗广告插屏 100px+ 偏移）。
+- **批量原子流水线 (`applet.batch`)**：多步确定性流程（如 `set_dialog_policy → input → tap → scroll → navigate`）直接打包到 `applet.batch({ steps: [...], after: "ui"|"light"|"screenshot" })` 单次跑完，大幅减少 LLM 轮次与 Token。
+- **单步动作 + 合并下一帧观察 (`applet.act`)**：支持传 `after: "ui"|"light"|"screenshot"`，把「动作 + 观察」两轮合为一轮；每次返回降噪后的 `causal_trace`（路由、`data_diff`、新触发业务请求/`wxapi`/云函数、底层 `WeixinJSBridge` 弹窗）。
+- **全窗口视觉定位 (`applet.screenshot`)**：`applet.screenshot({ mode: "window", grid: true, annotate: true })` 返回完整原生窗口 + `content_rect`（内容区包围盒）+ 100px 窗口坐标标尺 + `@eN` Set-of-Mark 红框标签，与 `applet.act({ action: "tap_xy", coord_space: "window" })` 1:1 对齐。
+- **一键解密与抓包摘要**：`decrypt_wxapkg({ action: "start", appid, wait: true })` 单次等待解密完成免轮询；`network({ action: "summary" })` 聚合去重业务接口并自动去噪（支持会话关闭后传 `session_id` 离线查询）；`applet.trace({ action: "export" })` 导出复现轨迹。
+- **连续测试多款小程序热保活**：关闭前一个时传 `close_runtime({ session_id, keep_host_warm: true })` 保留已登录宿主 5 分钟（下一个小程序约 2.8s 秒启，省去 30s+ 冷启）；全部测试结束调 `close_runtime({ all: true })` 彻底释放零残留。
 - **手机号授权弹窗**：遇到 `wx.getPhoneNumber` 原生弹窗可用 `confirm_phone_dialog({ action: "allow" })` 或 `applet.screenshot` + `tap_xy(coord_space="window")`。
 - **实时显隐窗口**：随时调用 `set_window_visibility({ hide: false | true })`。
 

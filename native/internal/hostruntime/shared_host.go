@@ -82,6 +82,19 @@ type sharedHost struct {
 	stopping     bool
 	terminated   bool
 	termErr      error
+	idleTimer    *time.Timer
+	keptWarm     bool
+}
+
+func (h *sharedHost) cancelIdleTimerLocked() {
+	if h == nil {
+		return
+	}
+	if h.idleTimer != nil {
+		h.idleTimer.Stop()
+		h.idleTimer = nil
+	}
+	h.keptWarm = false
 }
 
 func (h *sharedHost) releaseSlotOnce() {
@@ -261,6 +274,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 		h = nil
 	}
 	if h != nil {
+		h.cancelIdleTimerLocked()
 		if existing := h.byAppID[id]; existing != nil && !terminal(existing) {
 			return nil, fmt.Errorf("该账号下小程序 %s 已在运行中，请直接切换会话或先关闭后再启动", id)
 		}
@@ -479,11 +493,36 @@ func (m *Manager) runSharedSession(ctx context.Context, h *sharedHost, s *sessio
 		_ = h.writePortRoutesLocked()
 		_ = h.writeWindowPolicyLocked()
 		if len(h.applets) == 0 && !h.terminated {
-			h.stopping = true
-			if m.hosts[h.accountKey] == h {
-				delete(m.hosts, h.accountKey)
+			if s.keepHostWarm && h.loginOK && !h.stopping {
+				// Keep the authenticated shared host warm so the next launch
+				// skips the ~30s host+WeChatAppEx+ilink bootstrap (~2.8s warm launch).
+				// A safety idle timer guarantees the host auto-shuts down if unused.
+				ttl := 5 * time.Minute
+				h.cancelIdleTimerLocked()
+				h.keptWarm = true
+				targetHost := h
+				h.idleTimer = time.AfterFunc(ttl, func() {
+					m.mu.Lock()
+					if !targetHost.terminated && !targetHost.stopping && len(targetHost.applets) == 0 {
+						targetHost.stopping = true
+						targetHost.keptWarm = false
+						if m.hosts[targetHost.accountKey] == targetHost {
+							delete(m.hosts, targetHost.accountKey)
+						}
+						m.mu.Unlock()
+						targetHost.requestShutdown()
+						return
+					}
+					m.mu.Unlock()
+				})
+			} else {
+				h.cancelIdleTimerLocked()
+				h.stopping = true
+				if m.hosts[h.accountKey] == h {
+					delete(m.hosts, h.accountKey)
+				}
+				shutDownHost = true
 			}
-			shutDownHost = true
 		}
 		hostAlive := !h.terminated && !h.stopping
 		m.mu.Unlock()
@@ -1429,6 +1468,44 @@ func (m *Manager) CloseAppletOnHost(sessionID, appid string) (bool, error) {
 
 	reqID := fmt.Sprintf("close-%s-%d", sessionID[:min(8, len(sessionID))], seq)
 	return true, writeHostCommand(cmdDir, seq, reqID, "CLOSE", reqID, appid)
+}
+
+// SetSessionKeepHostWarm marks whether closing sessionID (when it is the last
+// applet on a shared host) should keep the authenticated host warm in an idle
+// pool for fast ~2.8s reuse by the next launch instead of shutting it down.
+func (m *Manager) SetSessionKeepHostWarm(sessionID string, keep bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.rows[sessionID]; s != nil {
+		s.keepHostWarm = keep
+	}
+}
+
+// ShutdownIdleHosts immediately stops all warm idle shared hosts that currently
+// have zero running applets, waiting up to ctx for clean exit.
+func (m *Manager) ShutdownIdleHosts(ctx context.Context) int {
+	m.mu.Lock()
+	idle := []*sharedHost{}
+	for k, h := range m.hosts {
+		if h != nil && !h.terminated && len(h.applets) == 0 {
+			h.cancelIdleTimerLocked()
+			h.stopping = true
+			delete(m.hosts, k)
+			idle = append(idle, h)
+		}
+	}
+	m.mu.Unlock()
+	for _, h := range idle {
+		h.requestShutdown()
+	}
+	for _, h := range idle {
+		select {
+		case <-h.done:
+		case <-ctx.Done():
+			return len(idle)
+		}
+	}
+	return len(idle)
 }
 
 type cappedWriter struct {

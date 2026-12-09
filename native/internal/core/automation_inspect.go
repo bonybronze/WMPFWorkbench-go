@@ -202,7 +202,7 @@ func buildInspectCoreJS(depth string, includeStorage bool) string {
 func (s *Service) appletInspect(ctx context.Context, args map[string]any) (any, error) {
 	conn, ws, sid, appid := s.resolveAutomationTarget(ctx, args)
 	if conn == nil {
-		return notConnected(), nil
+		return s.sessionUnavailableResponse(sid), nil
 	}
 	auto := s.automationFor(ws, conn)
 
@@ -334,7 +334,8 @@ func (s *Service) appletInspect(ctx context.Context, args map[string]any) (any, 
 		if err != nil {
 			out["ui_error"] = err.Error()
 			if !domUI {
-				out["ui_hint"] = "当前目标为小游戏/Canvas 渲染，无 WXML DOM 树；请改用 applet.screenshot(mode='window') + applet.act(action='tap_xy', coord_space='window')"
+				out["ui_error_code"] = "capability_unavailable"
+				out["ui_hint"] = "当前目标为小游戏/Canvas 渲染，无 WXML DOM 树；请改用 applet.screenshot(mode='window', grid=true) + applet.act(action='tap_xy', coord_space='window')"
 			}
 		} else {
 			out["ui"] = uiRes

@@ -162,6 +162,12 @@
           "default": false,
           "title": "复用已运行会话",
           "description": "true 时，若该 appid 已在运行中则直接复用并返回现有 session_id（reused=true）且绑定当前 Agent 默认会话，而不报错"
+        },
+        "force_two_hop": {
+          "type": "boolean",
+          "default": false,
+          "title": "强制二跳",
+          "description": "true 时跳过应用宝详情校验，直接通过 bridge_appid 走二跳启动目标小程序"
         }
       },
       "required": [
@@ -180,18 +186,27 @@
   },
   {
     "name": "close_runtime",
-    "description": "关闭指定自产宿主会话，等待观测器清理它创建的进程。\n\n    会话不存在或仍在清理时返回 ok=false + reason，不抛异常；已终态的会话关闭后从列表移除。\n    ",
+    "description": "关闭指定自产宿主会话，等待观测器清理它创建的进程。支持传 keep_host_warm=true 仅关闭该小程序而保留已登录的共享宿主（后续启动直接热启，约 2.8s，空闲 5 分钟自动退出）；或传 all=true 一键彻底关闭全部运行会话与热保活宿主。",
     "inputSchema": {
       "properties": {
         "session_id": {
           "title": "会话 ID",
           "type": "string",
-          "description": "运行会话 ID"
+          "description": "运行会话 ID（all=true 时可省略）"
+        },
+        "keep_host_warm": {
+          "title": "保持宿主热保活",
+          "type": "boolean",
+          "default": false,
+          "description": "true 时仅关闭本小程序窗口与 CDP 桥，保留已登录共享宿主 5 分钟供下一次 launch 秒级热启（约 2.8s）"
+        },
+        "all": {
+          "title": "关闭全部",
+          "type": "boolean",
+          "default": false,
+          "description": "true 时关闭全部运行中会话并回收所有热保活宿主（零进程残留）"
         }
       },
-      "required": [
-        "session_id"
-      ],
       "title": "参数",
       "type": "object"
     }
@@ -689,7 +704,7 @@
   },
   {
     "name": "network",
-    "description": "CDP 网络抓包。action: list/get/body/search/ws/diff/clear/delete。\n默认保留 7 天、最多 5 万条，每小时自动清理；clear 传 all=true 清空全部（搜索缓存不受影响）。\n触发 NetLog 细节见 resource wmpf://reference/netlog。",
+    "description": "CDP 网络抓包。action: list/summary/get/body/search/ws/diff/clear/delete。\nsummary 按 (method, host, path) 聚合去重业务接口并自动过滤静态资源与埋点噪声（极省 Token）；支持关闭会话后传 session_id/appid 离线查询历史库；type 过滤大小写不敏感。\n默认保留 7 天、最多 5 万条，每小时自动清理；clear 传 all=true 清空全部（搜索缓存不受影响）。\n触发 NetLog 细节见 resource wmpf://reference/netlog。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -699,6 +714,7 @@
           "title": "操作",
           "enum": [
             "list",
+            "summary",
             "get",
             "body",
             "diff",
@@ -708,7 +724,13 @@
             "clear",
             "config"
           ],
-          "description": "list 分页；get 详情；body 读包内容；diff 对比；ws 看 WebSocket 帧；search 搜索；delete/clear 删除；config 缓存策略"
+          "description": "list 分页；summary 去重业务接口摘要（推荐）；get 详情；body 读包内容；diff 对比；ws 看 WebSocket 帧；search 搜索；delete/clear 删除；config 缓存策略"
+        },
+        "include_noise": {
+          "type": "boolean",
+          "default": false,
+          "title": "包含噪声请求",
+          "description": "summary 用：true 时不过滤图片/字体/统计埋点请求"
         },
         "url_regex": {
           "type": "string",
@@ -1222,6 +1244,18 @@
           "default": "auto",
           "description": "数据来源",
           "title": "来源"
+        },
+        "wait": {
+          "type": "boolean",
+          "default": false,
+          "title": "等待完成",
+          "description": "action=start 时传 true 可在单次调用内同步等待解密完成并直接返回产物目录（通常 4-6 秒，免轮询）"
+        },
+        "wait_timeout_sec": {
+          "type": "integer",
+          "default": 30,
+          "title": "等待超时秒数",
+          "description": "wait=true 时的最大等待秒数（1-90）"
         }
       },
       "title": "参数",
@@ -2306,13 +2340,122 @@
           "type": "boolean",
           "default": false,
           "description": "true 时 causal_trace 不过滤图片/字体/统计埋点请求"
+        },
+        "after": {
+          "type": "string",
+          "enum": [
+            "none",
+            "light",
+            "ui",
+            "full",
+            "screenshot"
+          ],
+          "default": "none",
+          "description": "动作完成后顺带返回下一步状态（after_inspect 或 after_screenshot），可将 act->inspect 两轮压成一轮"
+        },
+        "grid": {
+          "type": "boolean",
+          "default": false,
+          "description": "配合 after=screenshot 使用：在截图上叠加 100px 窗口坐标标尺网格"
+        }
+      }
+    }
+  },
+  {
+    "name": "applet.batch",
+    "description": "单次调用原子执行多步 applet.act 动作流水线（最多 20 步，如 设弹窗策略 -> 输入 -> 点击 -> 滚动 -> 跳转），自动汇总全程路由变化、去重业务请求与弹窗，并在末尾附带最新页面观察/截图，大幅减少 Agent 往返轮次与 Token 消耗。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "required": [
+        "steps"
+      ],
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：目标会话 ID；省略时使用当前 Agent 绑定的默认会话"
+        },
+        "steps": {
+          "type": "array",
+          "description": "按顺序执行的动作列表（每项参数与 applet.act 完全一致，如 {action:\"input\", ref:\"@e3\", value:\"...\"}）",
+          "items": {
+            "type": "object"
+          }
+        },
+        "stop_on_error": {
+          "type": "boolean",
+          "default": true,
+          "description": "任一步骤返回 ok=false 时是否立即中止后续步骤"
+        },
+        "after": {
+          "type": "string",
+          "enum": [
+            "none",
+            "light",
+            "ui",
+            "full",
+            "screenshot"
+          ],
+          "default": "light",
+          "description": "批处理结束后的附带状态：light（默认）| ui | full | screenshot | none"
+        },
+        "grid": {
+          "type": "boolean",
+          "default": false,
+          "description": "配合 after=screenshot 使用：叠加 100px 坐标标尺网格"
+        },
+        "include_noise": {
+          "type": "boolean",
+          "default": false,
+          "description": "true 时汇总请求不过滤静态/埋点噪声"
+        }
+      }
+    }
+  },
+  {
+    "name": "applet.recon",
+    "description": "一键冷启侦察快照：单次调用同步返回当前运行态 + UI 可交互控件 + 能力矩阵 + L0/L1/L2 源码就绪度 + 静态 page_map（若已解包）+ 已捕获的去重业务 API 端点汇总（替代 5 次串行查询）。",
+    "inputSchema": {
+      "type": "object",
+      "title": "参数",
+      "properties": {
+        "session_id": {
+          "title": "会话 ID",
+          "type": "string",
+          "description": "可选：目标会话 ID；省略时使用当前 Agent 绑定的默认会话"
+        },
+        "include_ui": {
+          "type": "boolean",
+          "default": true,
+          "description": "true（默认）同时扫描 @eN 交互元素；false 仅轻量状态"
+        },
+        "include_page_map": {
+          "type": "boolean",
+          "default": true,
+          "description": "若本地已有解包源码，同时附带静态 page_map 路由与组件绑定摘要"
+        },
+        "max_elements": {
+          "type": "integer",
+          "default": 60,
+          "description": "UI 元素上限"
+        },
+        "max_endpoints": {
+          "type": "integer",
+          "default": 40,
+          "description": "去重业务 API 端点上限"
+        },
+        "include_noise": {
+          "type": "boolean",
+          "default": false,
+          "description": "true 时 API 汇总不过滤静态/埋点噪声"
         }
       }
     }
   },
   {
     "name": "applet.screenshot",
-    "description": "截取小程序完整窗口画面（含 flue.dll 渲染的原生标题栏、返回键、胶囊、原生弹窗、WebView/Canvas/Skyline），隐藏/cloaked 窗口同样支持无闪烁截取；内置共享宿主并发信号量与非黑屏量化校验（non_blank / luma_std）。\n\nmode=window（默认）截取完整原生 HWND 窗口，坐标与 applet.act(tap_xy, coord_space=window) 1:1 对齐；mode=cdp 仅截 WebView 区域。",
+    "description": "截取小程序完整窗口画面（含 flue.dll 渲染的原生标题栏、返回键、胶囊、原生弹窗、WebView/Canvas/Skyline），隐藏/cloaked 窗口同样支持无闪烁截取；返回 content_rect（内容区包围盒）与非黑屏量化校验（non_blank / luma_std）。\n\nmode=window（默认）截取完整原生 HWND 窗口，坐标与 applet.act(tap_xy, coord_space=window) 1:1 对齐；建议视觉点击时传 grid=true（叠加 100px 坐标标尺）或 annotate=true（叠加 @eN 红框与编号标签）。",
     "inputSchema": {
       "type": "object",
       "title": "参数",
@@ -2334,7 +2477,12 @@
         "annotate": {
           "type": "boolean",
           "default": false,
-          "description": "true 时在图上叠加最近一次 @eN 交互元素红框标注"
+          "description": "true 时在图上叠加最近一次 @eN 交互元素红框与编号标签（Set-of-Mark）"
+        },
+        "grid": {
+          "type": "boolean",
+          "default": false,
+          "description": "true 时在图上叠加 100px 原始窗口坐标标尺网格，便于视觉定位 tap_xy(coord_space=window) 零误差点击"
         },
         "format": {
           "type": "string",

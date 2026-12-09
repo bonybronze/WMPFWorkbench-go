@@ -336,7 +336,7 @@ func (m *Manager) Start(o Options) map[string]any {
 	t.event(map[string]any{"stage": "task_created", "appid": o.AppID})
 	m.wg.Add(1)
 	go func() { defer m.wg.Done(); m.run(t, o, selected, out, id) }()
-	return map[string]any{"grade": "confirmed", "ok": true, "task_id": id, "state": "queued", "appid": o.AppID, "version": ver, "source_mode": sourceMode, "package_sources": packageSources, "out_dir": out, "total_packages": len(selected), "pretty": o.Pretty, "notes": notes, "hint": "用 action=status 查询进度"}
+	return map[string]any{"grade": "confirmed", "ok": true, "task_id": id, "state": "queued", "appid": o.AppID, "version": ver, "source_mode": sourceMode, "package_sources": packageSources, "out_dir": out, "total_packages": len(selected), "pretty": o.Pretty, "notes": notes, "hint": fmt.Sprintf("请调用 decrypt_wxapkg(action=\"status\", task_id=%q) 查询进度，或在 start 时直接传 wait=true 等待完成", id)}
 }
 func (m *Manager) get(id string) (map[string]any, string) {
 	if id == "" {

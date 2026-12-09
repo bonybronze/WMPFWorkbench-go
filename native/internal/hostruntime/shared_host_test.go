@@ -463,3 +463,50 @@ func TestSharedHostPostLoginResetFailsReadyAppletsAndShutsDownHost(t *testing.T)
 	}
 	t.Fatalf("expected evicted host, error session, and terminated host on post-login host.Reset")
 }
+
+func TestSharedHostKeepWarmReusesSingleWorkerAcrossSequentialLaunches(t *testing.T) {
+	m, workerCount, _, _ := newMockSharedHostManager(t)
+	appA := "wx1111111111111111"
+	appB := "wx2222222222222222"
+
+	rawA, err := m.Launch(context.Background(), appA, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidA := rawA.(map[string]any)["session_id"].(string)
+	wctx, wc := context.WithTimeout(context.Background(), 5*time.Second)
+	if _, err := m.WaitReady(wctx, sidA); err != nil {
+		t.Fatal(err)
+	}
+	wc()
+
+	// Close A with keepHostWarm=true so the logged-in host stays warm in the idle pool.
+	m.SetSessionKeepHostWarm(sidA, true)
+	if _, err := m.CloseSession(context.Background(), sidA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sequential launch of B must reuse the warm host without spawning a second worker!
+	rawB, err := m.Launch(context.Background(), appB, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidB := rawB.(map[string]any)["session_id"].(string)
+	wctx2, wc2 := context.WithTimeout(context.Background(), 5*time.Second)
+	if _, err := m.WaitReady(wctx2, sidB); err != nil {
+		t.Fatal(err)
+	}
+	wc2()
+
+	if workerCount.Load() != 1 {
+		t.Fatalf("expected warm host reuse (workerCount=1), got %d", workerCount.Load())
+	}
+
+	// Stop B normally (keepHostWarm=false) must cleanly shut down the shared host.
+	if _, err := m.CloseSession(context.Background(), sidB); err != nil {
+		t.Fatal(err)
+	}
+	if stopped := m.ShutdownIdleHosts(context.Background()); stopped != 0 {
+		t.Fatalf("expected no lingering idle hosts after normal stop, got %d", stopped)
+	}
+}
