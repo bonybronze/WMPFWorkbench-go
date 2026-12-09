@@ -228,34 +228,41 @@ var analyticsNoiseHosts = []string{
 	"thirdwx.qlogo.cn",
 }
 
-// isNoiseRequest filters static media/font assets and telemetry beacons out of
-// causal_trace so agents focus on business API calls without blowing token budgets.
-func isNoiseRequest(rawURL, resourceType string) bool {
+// noiseCategory classifies a request into a human-readable filter bucket
+// ("image", "media", "font", "stylesheet", "servicewechat", "analytics",
+// "static_asset", or "" for business traffic).
+func noiseCategory(rawURL, resourceType string) string {
 	rt := strings.ToLower(strings.TrimSpace(resourceType))
 	switch rt {
 	case "image", "media", "font", "stylesheet":
-		return true
+		return rt
 	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
-		return false
+		return ""
 	}
 	host := strings.ToLower(u.Hostname())
 	if host == "servicewechat.com" {
-		return true
+		return "servicewechat"
 	}
 	for _, nh := range analyticsNoiseHosts {
 		if host == nh || strings.HasSuffix(host, "."+nh) || strings.Contains(host, nh) {
-			return true
+			return "analytics"
 		}
 	}
 	pathLower := strings.ToLower(u.Path)
 	for ext := range staticNoiseExts {
 		if strings.HasSuffix(pathLower, ext) {
-			return true
+			return "static_asset"
 		}
 	}
-	return false
+	return ""
+}
+
+// isNoiseRequest filters static media/font assets and telemetry beacons out of
+// causal_trace so agents focus on business API calls without blowing token budgets.
+func isNoiseRequest(rawURL, resourceType string) bool {
+	return noiseCategory(rawURL, resourceType) != ""
 }
 
 func computeDataDiff(before, after map[string]string) map[string]any {

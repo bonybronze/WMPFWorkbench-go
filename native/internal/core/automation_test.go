@@ -229,12 +229,19 @@ func TestSummarizeBusinessEndpointsClosedAccounting(t *testing.T) {
 		{RequestID: "6", URL: "https://api.biz.example.com/v1/order?id=1", Method: "POST", ResourceType: "XHR", Status: 200},
 		{RequestID: "7", URL: "https://api.biz.example.com/v1/order?id=2", Method: "POST", ResourceType: "XHR", Status: 200},
 	}
-	eps, kept, filtered := summarizeBusinessEndpoints(records, false, 40)
+	eps, kept, filtered, breakdown := summarizeBusinessEndpoints(records, false, 40)
 	if kept+filtered != len(records) {
 		t.Fatalf("accounting mismatch: kept(%d) + filtered(%d) != total(%d)", kept, filtered, len(records))
 	}
 	if kept != 2 || filtered != 5 || len(eps) != 1 {
 		t.Fatalf("expected kept=2 filtered=5 unique=1, got kept=%d filtered=%d unique=%d", kept, filtered, len(eps))
+	}
+	sumBreakdown := 0
+	for _, c := range breakdown {
+		sumBreakdown += c
+	}
+	if sumBreakdown != filtered || breakdown["image"] != 1 || breakdown["analytics"] != 1 || breakdown["empty_or_non_http"] != 3 {
+		t.Fatalf("unexpected filtered breakdown: %+v (sum=%d, filtered=%d)", breakdown, sumBreakdown, filtered)
 	}
 }
 

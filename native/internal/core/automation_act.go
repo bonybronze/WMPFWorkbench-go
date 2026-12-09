@@ -490,7 +490,7 @@ func (s *Service) appletAct(ctx context.Context, args map[string]any) (any, erro
 
 	case "set_dialog_policy":
 		updates := map[string]string{}
-		for _, k := range []string{"modal", "action_sheet", "authorize", "privacy"} {
+		for _, k := range []string{"modal", "action_sheet", "authorize", "privacy", "navigate_mini_program"} {
 			if v := strings.TrimSpace(str(args, k)); v != "" {
 				updates[k] = v
 			}

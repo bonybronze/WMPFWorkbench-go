@@ -209,8 +209,8 @@ func (s *Service) appletBatch(ctx context.Context, args map[string]any) (any, er
 
 // summarizeBusinessEndpoints groups persisted network records by (method, host,
 // path), filtering static assets, analytics telemetry, and non-HTTP/empty URLs
-// by default. Invariant: kept + filtered == len(records).
-func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEndpoints int) ([]map[string]any, int, int) {
+// by default. Invariant: kept + filtered == len(records), and sum(breakdown) == filtered.
+func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEndpoints int) ([]map[string]any, int, int, map[string]int) {
 	if maxEndpoints <= 0 {
 		maxEndpoints = 40
 	}
@@ -226,20 +226,26 @@ func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEn
 	}
 	groups := map[string]*agg{}
 	order := []string{}
+	breakdown := map[string]int{}
 	kept := 0
 	filtered := 0
 	for _, r := range records {
 		if r.URL == "" {
 			filtered++
+			breakdown["empty_or_non_http"]++
 			continue
 		}
-		if !includeNoise && isNoiseRequest(r.URL, r.ResourceType) {
-			filtered++
-			continue
+		if !includeNoise {
+			if cat := noiseCategory(r.URL, r.ResourceType); cat != "" {
+				filtered++
+				breakdown[cat]++
+				continue
+			}
 		}
 		u, err := url.Parse(r.URL)
 		if err != nil || (!includeNoise && (u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "")) {
 			filtered++
+			breakdown["empty_or_non_http"]++
 			continue
 		}
 		method := strings.ToUpper(strings.TrimSpace(r.Method))
@@ -307,7 +313,7 @@ func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEn
 			"sample_url":        g.sampleURL,
 		})
 	}
-	return out, kept, filtered
+	return out, kept, filtered, breakdown
 }
 
 // appletRecon delivers a one-shot combined intelligence snapshot (live runtime
@@ -351,6 +357,7 @@ func (s *Service) appletRecon(ctx context.Context, args map[string]any) (any, er
 
 	// Collect fresh network events and build deduplicated business API surface.
 	endpoints := []map[string]any{}
+	filteredBreakdown := map[string]int{}
 	sampledRequests := 0
 	keptRequests := 0
 	filteredNoise := 0
@@ -367,9 +374,45 @@ func (s *Service) appletRecon(ctx context.Context, args map[string]any) (any, er
 		if lerr == nil {
 			totalCaptured = total
 			sampledRequests = len(recs)
-			endpoints, keptRequests, filteredNoise = summarizeBusinessEndpoints(recs, boolean(args, "include_noise"), maxEndpoints)
+			endpoints, keptRequests, filteredNoise, filteredBreakdown = summarizeBusinessEndpoints(recs, boolean(args, "include_noise"), maxEndpoints)
 		}
 	}
+
+	// Also surface native wx.request / wx.cloud.callFunction endpoints captured by
+	// wxapi/cloud hooks, since WeChat native network calls can bypass Chromium Network.
+	var nativeAudit struct {
+		WXRequests     []map[string]any `json:"wx_requests"`
+		CloudFunctions []string         `json:"cloud_functions"`
+	}
+	_ = evalJSON(ctx, conn, 0, `(() => {
+  const out = { wx_requests: [], cloud_functions: [] };
+  try {
+    const wa = window.__wmpfWxAudit;
+    if (wa && Array.isArray(wa.calls)) {
+      const seen = new Set();
+      for (const c of wa.calls) {
+        const u = c && c.args && c.args.url;
+        if (typeof u === 'string' && u && !seen.has(u) && out.wx_requests.length < 30) {
+          seen.add(u);
+          out.wx_requests.push({ api: c.api || '', method: (c.args && c.args.method) || 'GET', url: u, statusCode: c.statusCode || null });
+        }
+      }
+    }
+  } catch (e) {}
+  try {
+    const ca = window.__wmpfCloudAudit;
+    if (ca && Array.isArray(ca.calls)) {
+      const seen = new Set();
+      for (const c of ca.calls) {
+        if (c && c.name && !seen.has(c.name) && out.cloud_functions.length < 30) {
+          seen.add(c.name);
+          out.cloud_functions.push(c.name);
+        }
+      }
+    }
+  } catch (e) {}
+  return out;
+})()`, false, &nativeAudit)
 
 	// Attach L0/L1/L2 source readiness + static page_map if already unpacked.
 	var packages []app.Package
@@ -380,6 +423,25 @@ func (s *Service) appletRecon(ctx context.Context, args map[string]any) (any, er
 	}
 	readiness := s.sourceReadiness(ctx, args, appid, packages)
 
+	apiSurface := map[string]any{
+		"total_captured":          totalCaptured,
+		"sampled_requests":        sampledRequests,
+		"kept_requests":           keptRequests,
+		"filtered_noise_requests": filteredNoise,
+		"filtered_breakdown":      filteredBreakdown,
+		"unique_endpoints":        len(endpoints),
+		"endpoints":               endpoints,
+	}
+	if len(nativeAudit.WXRequests) > 0 {
+		apiSurface["wx_request_endpoints"] = nativeAudit.WXRequests
+	}
+	if len(nativeAudit.CloudFunctions) > 0 {
+		apiSurface["cloud_functions"] = nativeAudit.CloudFunctions
+	}
+	if keptRequests == 0 && len(nativeAudit.WXRequests) == 0 && len(nativeAudit.CloudFunctions) == 0 {
+		apiSurface["note"] = "当前 Chromium Network 仅捕获静态/框架资源（见 filtered_breakdown）；若业务走原生 wx.request/云函数，可先启 wxapi.capture/cloud.capture 或执行业务操作后再查"
+	}
+
 	out := map[string]any{
 		"ok":               true,
 		"session_id":       sid,
@@ -387,14 +449,7 @@ func (s *Service) appletRecon(ctx context.Context, args map[string]any) (any, er
 		"elapsed_ms":       time.Since(started).Milliseconds(),
 		"inspect":          insMap,
 		"source_readiness": readiness,
-		"api_surface": map[string]any{
-			"total_captured":          totalCaptured,
-			"sampled_requests":        sampledRequests,
-			"kept_requests":           keptRequests,
-			"filtered_noise_requests": filteredNoise,
-			"unique_endpoints":        len(endpoints),
-			"endpoints":               endpoints,
-		},
+		"api_surface":      apiSurface,
 	}
 	if includePageMap && appid != "" {
 		if dir := s.findNewestUnpackedDir(appid); dir != "" {

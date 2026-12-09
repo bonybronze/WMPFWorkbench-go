@@ -46,8 +46,10 @@ type sharedHost struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	loginReady     chan struct{}
-	loginReadyOnce sync.Once
+	loginReady           chan struct{}
+	loginReadyOnce       sync.Once
+	firstAppletReady     chan struct{}
+	firstAppletReadyOnce sync.Once
 
 	cleanup      bool
 	cleanupState string
@@ -109,6 +111,13 @@ func (h *sharedHost) signalLoginReady() {
 		return
 	}
 	h.loginReadyOnce.Do(func() { close(h.loginReady) })
+}
+
+func (h *sharedHost) signalFirstAppletReady() {
+	if h == nil || h.firstAppletReady == nil {
+		return
+	}
+	h.firstAppletReadyOnce.Do(func() { close(h.firstAppletReady) })
 }
 
 func (h *sharedHost) signalCleanup() {
@@ -320,6 +329,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 			cancel:           hostCancel,
 			done:             make(chan struct{}),
 			loginReady:       make(chan struct{}),
+			firstAppletReady: make(chan struct{}),
 			cleanupDone:      make(chan struct{}),
 			screenshotSem:    make(chan struct{}, 1),
 			portRoutes:       map[string]int{},
@@ -337,6 +347,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 			h.terminated = true
 			close(h.done)
 			h.signalLoginReady()
+			h.signalFirstAppletReady()
 			h.releaseSlotOnce()
 		}
 		return nil, err
@@ -348,6 +359,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 			h.terminated = true
 			close(h.done)
 			h.signalLoginReady()
+			h.signalFirstAppletReady()
 			h.releaseSlotOnce()
 		}
 		return nil, err
@@ -359,6 +371,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 			h.terminated = true
 			close(h.done)
 			h.signalLoginReady()
+			h.signalFirstAppletReady()
 			h.releaseSlotOnce()
 		}
 		return nil, err
@@ -370,6 +383,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 			h.terminated = true
 			close(h.done)
 			h.signalLoginReady()
+			h.signalFirstAppletReady()
 			h.releaseSlotOnce()
 		}
 		return nil, err
@@ -458,6 +472,7 @@ func (m *Manager) runSharedSession(ctx context.Context, h *sharedHost, s *sessio
 			}
 			m.mu.Unlock()
 			h.signalLoginReady()
+			h.signalFirstAppletReady()
 			select {
 			case <-h.done:
 			default:
@@ -665,10 +680,12 @@ func (m *Manager) runSharedSession(ctx context.Context, h *sharedHost, s *sessio
 			go m.runSharedHostWorker(h, s, paths.inputs)
 		}
 	} else {
-		// Wait until the shared host finishes its initial ilink login before
-		// dispatching LaunchApplet via cmd_dir, so the host is already logged in.
+		// Wait until the shared host finishes both initial ilink login AND its
+		// first applet launch (code=0 / devtools setup) before dispatching a
+		// concurrent LAUNCH via cmd_dir, preventing simultaneous cold ilink
+		// LaunchApplet contention (code=106/200) while keeping warm launches instant.
 		select {
-		case <-h.loginReady:
+		case <-h.firstAppletReady:
 		case <-h.done:
 			m.mu.Lock()
 			err := h.termErr
@@ -757,6 +774,7 @@ func (m *Manager) runSharedHostWorker(h *sharedHost, firstSession *session, firs
 		}
 		m.mu.Unlock()
 		h.signalLoginReady()
+		h.signalFirstAppletReady()
 		h.signalCleanup()
 		close(h.done)
 		h.releaseSlotOnce()
@@ -1073,6 +1091,7 @@ func (m *Manager) hostEvent(h *sharedHost, event string, payload map[string]any)
 			if code, ok := payload["code"].(float64); ok {
 				if code == 0 {
 					s.launched = true
+					h.signalFirstAppletReady()
 				} else if (int(code) == 101 || int(code) == 200 || int(code) == 106) && !s.setupSeen && !s.cdpOK {
 					otherReady := false
 					for _, peer := range h.applets {

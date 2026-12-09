@@ -2288,6 +2288,14 @@
           ],
           "description": "set_dialog_policy：隐私授权弹窗策略"
         },
+        "navigate_mini_program": {
+          "type": "string",
+          "enum": [
+            "observe",
+            "cancel"
+          ],
+          "description": "set_dialog_policy：跨小程序跳转确认框策略（observe 仅记录到 causal_trace.dialogs；cancel 直接拦截防广告/导流跳出确认框挡屏）"
+        },
         "enabled": {
           "type": "boolean",
           "description": "mock_location：是否启用虚拟定位"

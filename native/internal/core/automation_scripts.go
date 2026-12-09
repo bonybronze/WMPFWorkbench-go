@@ -15,7 +15,7 @@ const automationDialogInstallJS = `(() => {
     installed: false,
     bridgeHooked: false,
     seq: 0,
-    policy: { modal: 'observe', action_sheet: 'observe', authorize: 'observe', privacy: 'observe' },
+    policy: { modal: 'observe', action_sheet: 'observe', authorize: 'observe', privacy: 'observe', navigate_mini_program: 'observe' },
     events: []
   });
   const push = (type, detail) => {
@@ -75,6 +75,25 @@ const automationDialogInstallJS = `(() => {
           }
           if (pol === 'deny') {
             const err = { errMsg: 'authorize:fail auth deny' };
+            setTimeout(() => { try { if (typeof cb === 'function') cb(err); } catch (e) {} }, 10);
+            return;
+          }
+          return origInvoke(api, args, cb);
+        }
+        if (api === 'navigateToMiniProgram' || api === 'openWeApp') {
+          const toAppId = a.appId || a.app_id || '';
+          const toPath = a.path || '';
+          const pol = st.policy.navigate_mini_program || 'observe';
+          push('navigate_mini_program', {
+            appId: toAppId,
+            path: toPath,
+            title: '即将打开小程序 ' + toAppId,
+            policy: pol,
+            native_confirm_expected: pol !== 'cancel',
+            via: 'bridge'
+          });
+          if (pol === 'cancel') {
+            const err = { errMsg: 'navigateToMiniProgram:fail cancel' };
             setTimeout(() => { try { if (typeof cb === 'function') cb(err); } catch (e) {} }, 10);
             return;
           }

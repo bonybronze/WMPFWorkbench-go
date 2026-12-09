@@ -399,11 +399,13 @@ func dispatchCDPMouseClick(ctx context.Context, conn *cdp.Session, x, y float64)
 	return err
 }
 
-func resolveLiveRefInActiveFrameJS(frameName, ref string, expectedGen int) string {
+func resolveLiveRefInActiveFrameJS(frameName, ref string, expectedGen int, expectedTag, expectedText string) string {
 	return fmt.Sprintf(`(() => {
   const wantFrame = %s;
   const wantRef = %s;
   const wantGen = %d;
+  const wantTag = %s;
+  const wantText = %s;
 
   let pf = wantFrame ? document.querySelector('iframe[name="' + wantFrame + '"]') : null;
   if (!pf) {
@@ -426,6 +428,34 @@ func resolveLiveRefInActiveFrameJS(frameName, ref string, expectedGen int) strin
   if (!el || !el.isConnected) {
     return { ok: false, stale: true, error: '元素引用 ' + wantRef + ' 对应的 DOM 节点已移除，请重新调用 applet.inspect(depth="ui")' };
   }
+  const actualTag = (el.tagName || '').toLowerCase();
+  const rawActual = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  const actualText = rawActual.length > 60 ? rawActual.slice(0, 60) + '...' : rawActual;
+  if (wantTag && actualTag && actualTag !== wantTag.toLowerCase()) {
+    return {
+      ok: false,
+      mismatch: true,
+      expected_tag: wantTag,
+      actual_tag: actualTag,
+      expected_text: wantText,
+      actual_text: actualText,
+      error: '元素引用 ' + wantRef + ' 标签已变更（原 ' + wantTag + '，现 ' + actualTag + '），已阻止误点'
+    };
+  }
+  // Guard against in-place reactive DOM reuse (e.g. uni-app/Vue mutating button text
+  // from "去水印" to "粘贴链接") while allowing editable input/textarea values to change.
+  const isEditable = actualTag === 'wx-input' || actualTag === 'input' || actualTag === 'wx-textarea' || actualTag === 'textarea';
+  if (!isEditable && wantText && actualText && actualText !== wantText && !actualText.includes(wantText) && !wantText.includes(actualText)) {
+    return {
+      ok: false,
+      mismatch: true,
+      expected_tag: wantTag,
+      actual_tag: actualTag,
+      expected_text: wantText,
+      actual_text: actualText,
+      error: '元素引用 ' + wantRef + ' 内容已漂移（原 "' + wantText + '"，现 "' + actualText + '"），已阻止静默误点'
+    };
+  }
   try {
     const st = w.getComputedStyle(el);
     if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.02) {
@@ -444,7 +474,7 @@ func resolveLiveRefInActiveFrameJS(frameName, ref string, expectedGen int) strin
     y: fr.top + r.top + r.height / 2,
     rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
   };
-})()`, jsString(frameName), jsString(ref), expectedGen)
+})()`, jsString(frameName), jsString(ref), expectedGen, jsString(expectedTag), jsString(expectedText))
 }
 
 func locateElementInActiveFrameJS(text, selector, matchMode string, index int) string {
@@ -585,21 +615,40 @@ func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAu
 		liveResolved := false
 		var liveRect map[string]any
 		var live struct {
-			OK       bool           `json:"ok"`
-			Stale    bool           `json:"stale"`
-			Fallback bool           `json:"fallback"`
-			Error    string         `json:"error"`
-			X        float64        `json:"x"`
-			Y        float64        `json:"y"`
-			Rect     map[string]any `json:"rect"`
+			OK           bool           `json:"ok"`
+			Stale        bool           `json:"stale"`
+			Mismatch     bool           `json:"mismatch"`
+			Fallback     bool           `json:"fallback"`
+			Error        string         `json:"error"`
+			ExpectedTag  string         `json:"expected_tag"`
+			ActualTag    string         `json:"actual_tag"`
+			ExpectedText string         `json:"expected_text"`
+			ActualText   string         `json:"actual_text"`
+			X            float64        `json:"x"`
+			Y            float64        `json:"y"`
+			Rect         map[string]any `json:"rect"`
 		}
-		if err := evalJSON(ctx, conn, 0, resolveLiveRefInActiveFrameJS(r.FrameName, ref, r.PageGen), false, &live); err == nil {
+		if err := evalJSON(ctx, conn, 0, resolveLiveRefInActiveFrameJS(r.FrameName, ref, r.PageGen, r.Tag, r.Text), false, &live); err == nil {
+			if live.Mismatch {
+				return map[string]any{
+					"ok":            false,
+					"code":          "ref_mismatch",
+					"ref":           ref,
+					"expected_tag":  live.ExpectedTag,
+					"actual_tag":    live.ActualTag,
+					"expected_text": live.ExpectedText,
+					"actual_text":   live.ActualText,
+					"error":         live.Error,
+					"hint":          "页面内元素已动态变更，请重新调用 applet.inspect(depth='ui') 获取最新 @eN 或改用 text=... 精确点击",
+				}, nil
+			}
 			if live.Stale {
 				return map[string]any{
 					"ok":    false,
 					"code":  "stale_ref",
 					"ref":   ref,
 					"error": live.Error,
+					"hint":  "请重新调用 applet.inspect(depth='ui') 刷新元素引用",
 				}, nil
 			}
 			if live.OK {

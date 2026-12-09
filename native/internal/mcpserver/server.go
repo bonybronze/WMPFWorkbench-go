@@ -124,7 +124,8 @@ const ServerInstructions = `WMPF 小程序工作台 MCP（微信小程序静态�
    - 多 Agent 并发时每个客户端自动隔离默认会话；同一 Agent 同时操作多个小程序时请显式传 session_id。如需复用已运行会话，launch 可传 reuse_if_running=true。
 
 【高频避坑要点】
-- launch 推荐传 wait_ready=true；连续测试多款小程序用 close_runtime(session_id, keep_host_warm=true) 可省去 30s+ 重复冷启动。
+- launch 默认已开启失败自愈（restart_on_failure=true），推荐传 wait_ready=true；连续测试多款小程序用 close_runtime(session_id, keep_host_warm=true) 可省去 30s+ 重复冷启动。
+- 错误判定约定：工具调用成败请统一检查 isError===true 或返回体 ok===false，并优先读取结构化 code（如 stale_ref / ref_mismatch / capability_unavailable / session_closed / upstream_network_timeout）与 hint；如需防止广告/导流卡弹出「即将打开其他小程序」确认框，可在 set_dialog_policy 传 navigate_mini_program="cancel"。
 - 小程序业务上下文（wx、__wxConfig、getCurrentPages）位于 iframe[name=appContext] 内，不在顶层 window；用 console.eval / cdp_evaluate 时先取 document.querySelector('iframe[name=appContext]')?.contentWindow。
 - decrypt_wxapkg 进度查询可直接传 wait=true 或调 decrypt_wxapkg(action="status", task_id=...)（不要盲轮询）。
 - search_mini_programs 的 wechat/yyb 来源使用真实账号，严禁循环或批量高频调用（防风控）；本机已有包优先用 source="offline"。`

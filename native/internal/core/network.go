@@ -467,13 +467,14 @@ func (n *NetworkTool) summary(ctx context.Context, conn *cdp.Session, store *net
 	if err != nil {
 		return map[string]any{"ok": false, "error": err.Error()}, nil
 	}
-	endpoints, kept, filtered := summarizeBusinessEndpoints(recs, boolArg(args, "include_noise"), maxEp)
+	endpoints, kept, filtered, breakdown := summarizeBusinessEndpoints(recs, boolArg(args, "include_noise"), maxEp)
 	return map[string]any{
 		"ok":                      true,
 		"total_captured":          total,
 		"sampled_requests":        len(recs),
 		"kept_requests":           kept,
 		"filtered_noise_requests": filtered,
+		"filtered_breakdown":      breakdown,
 		"unique_endpoints":        len(endpoints),
 		"endpoints":               endpoints,
 	}, nil
