@@ -156,7 +156,7 @@ func New(c *core.Service) (*mcp.Server, error) {
 				return result(nil, errors.New("arguments 必须是对象")), nil
 			}
 			if err := resolved.Validate(args); err != nil {
-				return result(nil, errors.New("工具参数类型、必填字段或枚举值不正确")), nil
+				return result(nil, fmt.Errorf("参数校验失败：%s", err.Error())), nil
 			}
 			// Apply the frozen defaults without re-inferring a schema from Go structs.
 			var data map[string]any

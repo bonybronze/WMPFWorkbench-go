@@ -10,9 +10,10 @@ import (
 	"wmpfworkbench/internal/cdp"
 )
 
-func buildInspectActiveUIJS(frameName string, maxEls int, includeHidden bool) string {
+func buildInspectActiveUIJS(frameName string, refGen, maxEls int, includeHidden bool) string {
 	return fmt.Sprintf(`(() => {
   const wantName = %s;
+  const refGen = %d;
   const maxEls = %d;
   const includeHidden = %t;
 
@@ -81,6 +82,7 @@ func buildInspectActiveUIJS(frameName string, maxEls int, includeHidden bool) st
   };
 
   const results = [];
+  const resultNodes = [];
   const seenRects = new Set();
   const walk = root => {
     if (!root) return;
@@ -138,6 +140,7 @@ func buildInspectActiveUIJS(frameName string, maxEls int, includeHidden bool) st
         in_viewport: inVP,
         rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
       });
+      resultNodes.push(el);
     }
   };
   walk(d.body);
@@ -168,8 +171,18 @@ func buildInspectActiveUIJS(frameName string, maxEls int, includeHidden bool) st
         in_viewport: true,
         rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
       });
+      resultNodes.push(el);
     }
   }
+
+  // Bind live DOM nodes to @e1..@eN in page-frame window so subsequent tap/input
+  // resolves live coordinates even if async ads or dynamic content shift layout.
+  const slicedNodes = resultNodes.slice(0, maxEls);
+  const refMap = {};
+  for (let i = 0; i < slicedNodes.length; i++) {
+    refMap['@e' + (i + 1)] = slicedNodes[i];
+  }
+  w.__wmpfRefNodes = { gen: refGen, map: refMap };
 
   return {
     ok: true,
@@ -181,7 +194,7 @@ func buildInspectActiveUIJS(frameName string, maxEls int, includeHidden bool) st
     truncated: results.length > maxEls,
     elements: results.slice(0, maxEls)
   };
-})()`, jsString(frameName), maxEls, includeHidden)
+})()`, jsString(frameName), refGen, maxEls, includeHidden)
 }
 
 func buildInspectH5UIJS(maxEls int) string {
@@ -243,16 +256,16 @@ func (s *Service) inspectActiveUI(ctx context.Context, conn *cdp.Session, auto *
 			} `json:"rect"`
 		} `json:"elements"`
 	}
-	if err := evalJSON(ctx, conn, 0, buildInspectActiveUIJS(activeFrameName, maxEls, includeHidden), false, &raw); err != nil {
+	auto.mu.Lock()
+	nextGen := auto.pageGen + 1
+	auto.mu.Unlock()
+
+	if err := evalJSON(ctx, conn, 0, buildInspectActiveUIJS(activeFrameName, nextGen, maxEls, includeHidden), false, &raw); err != nil {
 		return nil, err
 	}
 	if !raw.OK {
 		return nil, fmt.Errorf("%s", raw.Error)
 	}
-
-	auto.mu.Lock()
-	nextGen := auto.pageGen + 1
-	auto.mu.Unlock()
 
 	refs := make([]uiRef, 0, len(raw.Elements))
 	publicEls := make([]map[string]any, 0, len(raw.Elements))
@@ -386,6 +399,54 @@ func dispatchCDPMouseClick(ctx context.Context, conn *cdp.Session, x, y float64)
 	return err
 }
 
+func resolveLiveRefInActiveFrameJS(frameName, ref string, expectedGen int) string {
+	return fmt.Sprintf(`(() => {
+  const wantFrame = %s;
+  const wantRef = %s;
+  const wantGen = %d;
+
+  let pf = wantFrame ? document.querySelector('iframe[name="' + wantFrame + '"]') : null;
+  if (!pf) {
+    const appFrame = document.querySelector('iframe[name=appContext]');
+    const aw = (appFrame && appFrame.contentWindow) || window;
+    const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
+    const top = pages.length ? pages[pages.length - 1] : null;
+    const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
+    if (wid > 0) pf = document.querySelector('iframe[name="page-frame_' + wid + '"]');
+  }
+  if (!pf) pf = document.querySelector('iframe.page_frame');
+  if (!pf || !pf.contentWindow || !pf.contentDocument) return { ok: false, fallback: true };
+
+  const w = pf.contentWindow;
+  const reg = w.__wmpfRefNodes;
+  if (!reg || reg.gen !== wantGen || !reg.map || !(wantRef in reg.map)) {
+    return { ok: false, fallback: true };
+  }
+  const el = reg.map[wantRef];
+  if (!el || !el.isConnected) {
+    return { ok: false, stale: true, error: '元素引用 ' + wantRef + ' 对应的 DOM 节点已移除，请重新调用 applet.inspect(depth="ui")' };
+  }
+  try {
+    const st = w.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') <= 0.02) {
+      return { ok: false, stale: true, error: '元素引用 ' + wantRef + ' 当前已隐藏，请重新调用 applet.inspect(depth="ui")' };
+    }
+  } catch (e) {}
+  try { el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); } catch (e) {}
+  const fr = pf.getBoundingClientRect();
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) {
+    return { ok: false, stale: true, error: '元素引用 ' + wantRef + ' 当前尺寸为空，请重新调用 applet.inspect(depth="ui")' };
+  }
+  return {
+    ok: true,
+    x: fr.left + r.left + r.width / 2,
+    y: fr.top + r.top + r.height / 2,
+    rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+  };
+})()`, jsString(frameName), jsString(ref), expectedGen)
+}
+
 func locateElementInActiveFrameJS(text, selector, matchMode string, index int) string {
 	return fmt.Sprintf(`(() => {
   const wantText = %s;
@@ -400,7 +461,7 @@ func locateElementInActiveFrameJS(text, selector, matchMode string, index int) s
   const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
   let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : null;
   if (!pf) pf = document.querySelector('iframe.page_frame');
-  if (!pf || !pf.contentDocument || !pf.contentDocument.body) return { ok: false, error: 'active page-frame missing' };
+  if (!pf || !pf.contentDocument || !pf.contentDocument.body) return { ok: false, code: 'capability_unavailable', error: 'active page-frame missing (当前目标如小游戏/Canvas 无 WXML DOM 树，请改用 applet.screenshot(mode="window") + applet.act(action="tap_xy", coord_space="window"))' };
 
   const d = pf.contentDocument;
   const w = pf.contentWindow;
@@ -518,22 +579,60 @@ func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAu
 			}
 			return res, nil
 		}
-		vx := r.FrameX + r.X + r.W/2
-		vy := r.FrameY + r.Y + r.H/2
+		snapX := r.FrameX + r.X + r.W/2
+		snapY := r.FrameY + r.Y + r.H/2
+		vx, vy := snapX, snapY
+		liveResolved := false
+		var liveRect map[string]any
+		var live struct {
+			OK       bool           `json:"ok"`
+			Stale    bool           `json:"stale"`
+			Fallback bool           `json:"fallback"`
+			Error    string         `json:"error"`
+			X        float64        `json:"x"`
+			Y        float64        `json:"y"`
+			Rect     map[string]any `json:"rect"`
+		}
+		if err := evalJSON(ctx, conn, 0, resolveLiveRefInActiveFrameJS(r.FrameName, ref, r.PageGen), false, &live); err == nil {
+			if live.Stale {
+				return map[string]any{
+					"ok":    false,
+					"code":  "stale_ref",
+					"ref":   ref,
+					"error": live.Error,
+				}, nil
+			}
+			if live.OK {
+				vx, vy = live.X, live.Y
+				liveResolved = true
+				liveRect = live.Rect
+			}
+		}
 		if err := dispatchCDPMouseClick(ctx, conn, vx, vy); err != nil {
 			return nil, err
 		}
-		return map[string]any{
-			"ok":    true,
-			"ref":   ref,
-			"tag":   r.Tag,
-			"text":  r.Text,
-			"point": map[string]any{"x": math.Round(vx), "y": math.Round(vy)},
-		}, nil
+		res := map[string]any{
+			"ok":            true,
+			"ref":           ref,
+			"tag":           r.Tag,
+			"text":          r.Text,
+			"live_resolved": liveResolved,
+			"point":         map[string]any{"x": math.Round(vx), "y": math.Round(vy)},
+		}
+		if liveRect != nil {
+			res["rect"] = liveRect
+		}
+		if liveResolved {
+			if drift := math.Round(math.Hypot(vx-snapX, vy-snapY)); drift >= 2 {
+				res["drift_px"] = drift
+			}
+		}
+		return res, nil
 	}
 
 	var loc struct {
 		OK                  bool             `json:"ok"`
+		Code                string           `json:"code"`
 		Error               string           `json:"error"`
 		Tag                 string           `json:"tag"`
 		Text                string           `json:"text"`
@@ -548,7 +647,11 @@ func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAu
 		return nil, err
 	}
 	if !loc.OK {
-		return map[string]any{"ok": false, "error": loc.Error}, nil
+		out := map[string]any{"ok": false, "error": loc.Error}
+		if loc.Code != "" {
+			out["code"] = loc.Code
+		}
+		return out, nil
 	}
 	if err := dispatchCDPMouseClick(ctx, conn, loc.X, loc.Y); err != nil {
 		return nil, err

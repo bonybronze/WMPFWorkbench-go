@@ -1129,18 +1129,17 @@ func (m *Manager) hostEvent(h *sharedHost, event string, payload map[string]any)
 			wasLoggedIn := h.loginOK
 			if wasLoggedIn {
 				// After WeChatAppEx crashes and relaunches, the fresh browser
-				// process starts with ilink logged_in=0; evict this host so new
-				// launches do not reuse an unauthenticated browser, and fail
-				// any pending (not-yet-ready) applets immediately.
+				// process starts with ilink logged_in=0 and every existing
+				// applet window/CDP connection on this host is destroyed.
+				// Evict the host, fail ALL non-terminal applets (including
+				// already-ready ones), and shut down the orphaned host so no
+				// zombie processes or ghost "running" sessions remain.
 				h.loginOK = false
 				if m.hosts[h.accountKey] == h {
 					delete(m.hosts, h.accountKey)
 				}
-				for _, s := range h.applets {
-					if !terminal(s) && !s.setupSeen && !s.cdpOK {
-						m.failReady(s, "host_reset", "共享宿主浏览器进程意外重置，登录态已失效")
-					}
-				}
+				m.failHostAppletsLocked(h, "host_reset", "共享宿主浏览器进程意外重置，窗口与调试会话已失效")
+				go h.requestShutdown()
 			}
 			if m.noteHostResetLocked(h) {
 				m.failHostAppletsLocked(h, "repeated_reset", fmt.Sprintf("count=%d", h.resetCount))

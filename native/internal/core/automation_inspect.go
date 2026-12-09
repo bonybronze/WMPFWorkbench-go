@@ -163,7 +163,7 @@ func buildInspectCoreJS(depth string, includeStorage bool) string {
     } catch (e) { storage = { error: String(e) }; }
   }
 
-  const dlg = (aw && aw.__wmpfAutoDialog) || null;
+  const dlg = (aw && aw.__wmpfAutoDialog) || window.__wmpfAutoDialog || null;
   const recentToasts = [];
   const recentModals = [];
   if (dlg && Array.isArray(dlg.events)) {

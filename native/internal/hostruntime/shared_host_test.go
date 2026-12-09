@@ -415,3 +415,51 @@ func TestDiagnoseWorkerExitIncludesStderrAndObsDir(t *testing.T) {
 		t.Fatalf("unexpected diagnosed error: %s", msg)
 	}
 }
+
+func TestSharedHostPostLoginResetFailsReadyAppletsAndShutsDownHost(t *testing.T) {
+	m, _, _, _ := newMockSharedHostManager(t)
+	appA := "wxaaaaaaaaaaaaaaaa"
+
+	rawA, err := m.Launch(context.Background(), appA, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidA := rawA.(map[string]any)["session_id"].(string)
+	wctx, wc := context.WithTimeout(context.Background(), 5*time.Second)
+	if _, err := m.WaitReady(wctx, sidA); err != nil {
+		t.Fatal(err)
+	}
+	wc()
+
+	m.mu.Lock()
+	h := m.hosts["default"]
+	s := m.rows[sidA]
+	s.setupSeen = true
+	s.cdpOK = true
+	m.mu.Unlock()
+	if h == nil {
+		t.Fatal("expected active shared host")
+	}
+
+	// Simulate post-login WeChatAppEx crash/reset after A is already debug_ready.
+	m.hostEvent(h, "script", map[string]any{"event": "host.Reset"})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		evicted := m.hosts["default"] == nil
+		state := s.state
+		hTerm := h.terminated
+		m.mu.Unlock()
+		if evicted && state == "error" && hTerm {
+			// Also verify ProcessInventory skips verified-closed/dead sessions cleanly.
+			s.cleanup = true
+			if inv := m.ProcessInventory(); len(inv) != 0 {
+				t.Fatalf("expected empty ProcessInventory after terminated+cleaned session, got %+v", inv)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected evicted host, error session, and terminated host on post-login host.Reset")
+}

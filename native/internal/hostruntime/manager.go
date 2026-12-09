@@ -289,6 +289,9 @@ func (m *Manager) ProcessInventory() []map[string]any {
 	defer m.mu.Unlock()
 	out := []map[string]any{}
 	for _, s := range m.rows {
+		if terminal(s) && s.cleanupState != "failed" && (s.cleanup || !holdsResources(s)) {
+			continue
+		}
 		for _, pid := range s.pids {
 			out = append(out, map[string]any{"pid": pid, "session_id": s.id, "appid": s.appid, "state": s.state, "source": "observer"})
 		}
