@@ -448,6 +448,8 @@ func (m *Manager) runSharedSession(ctx context.Context, h *sharedHost, s *sessio
 			m.mu.Lock()
 			h.stopping = true
 			h.terminated = true
+			h.cleanup = true
+			h.cleanupState = "verified"
 			if runErr != nil {
 				h.termErr = runErr
 			}
@@ -557,6 +559,11 @@ func (m *Manager) runSharedSession(ctx context.Context, h *sharedHost, s *sessio
 
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		if s.cleanupState == "" && !s.started && s.workerPID == 0 && len(s.pids) == 0 {
+			s.cleanup = true
+			s.cleanupState = "verified"
+			m.signalCleanup(s)
+		}
 		hasReadyFailure := s.readyErr != nil || channelClosed(s.readyFailed)
 		if hasReadyFailure && s.state != "error" {
 			s.state = "error"
@@ -1066,14 +1073,26 @@ func (m *Manager) hostEvent(h *sharedHost, event string, payload map[string]any)
 			if code, ok := payload["code"].(float64); ok {
 				if code == 0 {
 					s.launched = true
-				} else if (int(code) == 101 || int(code) == 200) && !s.setupSeen && !s.cdpOK {
-					if int(code) == 101 {
+				} else if (int(code) == 101 || int(code) == 200 || int(code) == 106) && !s.setupSeen && !s.cdpOK {
+					otherReady := false
+					for _, peer := range h.applets {
+						if peer != s && !terminal(peer) && (peer.setupSeen || peer.cdpOK) {
+							otherReady = true
+							break
+						}
+					}
+					if int(code) == 101 || !otherReady {
 						h.loginOK = false
 						if m.hosts[h.accountKey] == h {
 							delete(m.hosts, h.accountKey)
 						}
+						go h.requestShutdown()
 					}
-					m.failReady(s, "host_reset", fmt.Sprintf("host.applet_event code=%d", int(code)))
+					reason := "host_reset"
+					if int(code) == 106 {
+						reason = "host_timeout"
+					}
+					m.failReady(s, reason, fmt.Sprintf("host.applet_event code=%d", int(code)))
 				}
 			}
 		}

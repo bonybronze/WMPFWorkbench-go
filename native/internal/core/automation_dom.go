@@ -985,7 +985,7 @@ func (s *Service) actScroll(ctx context.Context, conn *cdp.Session, auto *Sessio
   const top = pages.length ? pages[pages.length - 1] : null;
   const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
   let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : document.querySelector('iframe.page_frame');
-  if (!pf || !pf.contentWindow || !pf.contentDocument) return {ok:false, error:'active page-frame missing'};
+  if (!pf || !pf.contentWindow || !pf.contentDocument) return {ok:false, code:'capability_unavailable', error:'active page-frame missing (当前目标如小游戏/Canvas 无 WXML DOM 树，不支持 DOM 滚动)', hint:'请改用 applet.act(action="swipe", coord_space="window") 进行窗口手势滑动'};
   const w = pf.contentWindow, d = pf.contentDocument;
   const beforeY = Math.round(w.scrollY || d.documentElement.scrollTop || 0);
   if (toText) {

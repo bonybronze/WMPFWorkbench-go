@@ -160,9 +160,11 @@ func (s *Service) collectCausalEvents(ctx context.Context, conn *cdp.Session, ws
 
 	trace := map[string]any{
 		"route": map[string]any{
-			"before":  before.Route,
-			"after":   after.Route,
-			"changed": before.Route != after.Route,
+			"before":            before.Route,
+			"after":             after.Route,
+			"page_count_before": before.PageCount,
+			"page_count_after":  after.PageCount,
+			"changed":           before.Route != after.Route || before.PageCount != after.PageCount,
 		},
 		"data_diff":               computeDataDiff(before.DataHashes, after.DataHashes),
 		"new_requests":            newReqs,
@@ -206,6 +208,35 @@ func (s *Service) waitForActionCondition(ctx context.Context, conn *cdp.Session,
 
 	hasExplicit := routeChange || urlContains != "" || textAppear != "" || textDisappear != ""
 	if !hasExplicit {
+		// Explicit navigation actions (navigate / back) often load lazy subpackages
+		// (600-1800ms) AFTER wx.navigateTo resolves :ok. Poll until getCurrentPages()
+		// reflects the new route or stack depth (capped at 2500ms) so causal_trace.route
+		// never emits false negatives that mislead agents into double-navigating.
+		if !explicitIdle && (action == "navigate" || action == "back") {
+			deadline := time.Now().Add(2500 * time.Millisecond)
+			ticker := time.NewTicker(120 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				cur := captureCausalSnap(ctx, conn)
+				if cur.Route != before.Route || cur.PageCount != before.PageCount {
+					settle := time.NewTimer(120 * time.Millisecond)
+					select {
+					case <-settle.C:
+					case <-ctx.Done():
+						settle.Stop()
+					}
+					return
+				}
+				if time.Now().After(deadline) {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		}
 		timer := time.NewTimer(time.Duration(idleMS) * time.Millisecond)
 		select {
 		case <-timer.C:
@@ -213,10 +244,10 @@ func (s *Service) waitForActionCondition(ctx context.Context, conn *cdp.Session,
 			timer.Stop()
 			return
 		}
-		// For actions that commonly trigger async wx.navigateTo / page transitions,
+		// For tap/tap_xy that commonly trigger async wx.navigateTo / page transitions,
 		// do one brief extra settle check when the route hasn't changed yet so
 		// causal_trace.route.after captures typical 350-600ms transitions.
-		if !explicitIdle && (action == "tap" || action == "tap_xy" || action == "navigate" || action == "back") {
+		if !explicitIdle && (action == "tap" || action == "tap_xy") {
 			cur := captureCausalSnap(ctx, conn)
 			if cur.Route == before.Route && cur.PageCount == before.PageCount {
 				extra := time.NewTimer(250 * time.Millisecond)
@@ -610,6 +641,14 @@ func (s *Service) appletAct(ctx context.Context, args map[string]any) (any, erro
 	}
 	if errMsg != "" {
 		resp["error"] = errMsg
+	}
+	if !ok && detail != nil {
+		if code := str(detail, "code"); code != "" {
+			resp["code"] = code
+		}
+		if hint := str(detail, "hint"); hint != "" {
+			resp["hint"] = hint
+		}
 	}
 	afterMode := strings.ToLower(strings.TrimSpace(str(args, "after")))
 	if ok && afterMode != "" && afterMode != "none" {

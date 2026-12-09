@@ -128,9 +128,9 @@
           "title": "坏预加载时重启"
         },
         "restart_on_failure": {
-          "description": "可恢复失败时是否自动重启",
+          "description": "可恢复失败（如上游超时/host_reset/preload_only）时自动重启一次（默认 true）",
           "type": "boolean",
-          "default": false,
+          "default": true,
           "title": "失败时重启"
         },
         "force_two_hop": {
@@ -2482,7 +2482,7 @@
         "grid": {
           "type": "boolean",
           "default": false,
-          "description": "true 时在图上叠加 100px 原始窗口坐标标尺网格，便于视觉定位 tap_xy(coord_space=window) 零误差点击"
+          "description": "true 时在缩放前按原始窗口坐标系叠加 100px 标尺网格，读图上的刻度数字即可直接 1:1 传给 tap_xy(coord_space=window)，无需再乘除 scale"
         },
         "format": {
           "type": "string",

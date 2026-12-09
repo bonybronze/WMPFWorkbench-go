@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"net/http"
 	"net/http/httptest"
@@ -144,5 +145,20 @@ func TestHTTPRequiresBearerOnAllRoutes(t *testing.T) {
 	}
 	if _, err = HTTP(c, srv, "", func() {}); err == nil {
 		t.Fatal("empty token allowed")
+	}
+}
+
+func TestResultPreservesStructuredErrorPayload(t *testing.T) {
+	res := result(map[string]any{
+		"code":      "upstream_network_timeout",
+		"retriable": true,
+		"hint":      "retry later",
+	}, errors.New("EOF"))
+	if !res.IsError {
+		t.Fatal("expected IsError=true")
+	}
+	sc, ok := res.StructuredContent.(map[string]any)
+	if !ok || sc["code"] != "upstream_network_timeout" || sc["retriable"] != true || sc["ok"] != false || sc["error"] != "EOF" {
+		t.Fatalf("expected structured error payload, got %+v", res.StructuredContent)
 	}
 }

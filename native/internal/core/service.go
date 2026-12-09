@@ -76,12 +76,54 @@ func validSessionID(id string) bool {
 	return sessionIDPattern.MatchString(id) && id != "." && id != ".."
 }
 
+func isTransientNetworkText(msg string) bool {
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "eof") ||
+		strings.Contains(low, "timeout") ||
+		strings.Contains(low, "deadline exceeded") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "连接失败") ||
+		strings.Contains(low, "http 5")
+}
+
 func recoverableReadyFailure(reason string) bool {
 	switch reason {
 	case "host_timeout", "repeated_reset", "host_reset", "bad_preload", "preload_only", "login_failed", "watchdog", "observer_failed":
 		return true
 	default:
 		return false
+	}
+}
+
+func recoverableReadyFailureWithDetail(reason, detail string) bool {
+	if recoverableReadyFailure(reason) {
+		return true
+	}
+	return reason == "session_error" && isTransientNetworkText(detail)
+}
+
+func launchFailureMeta(reason, errText string) (code string, retriable bool, hint string) {
+	if isTransientNetworkText(errText) {
+		return "upstream_network_timeout", true, "上游应用宝/登录网络瞬断或超时，请稍后重试（或传 force_two_hop=true 走跳板二跳）"
+	}
+	switch reason {
+	case "host_reset", "repeated_reset":
+		return "host_reset", true, "共享宿主启动阶段异常重置（已自动驱逐旧宿主），重新调用 launch 即可拉起干净宿主"
+	case "host_timeout", "watchdog":
+		return "host_timeout", true, "小程序启动等待超时，请重试 launch（网络较慢时可适当重试）"
+	case "preload_only", "bad_preload":
+		return "preload_only", true, "WMPF 仅进入预加载槽位未拉起目标小程序，请重试 launch"
+	case "login_required", "login_kicked":
+		return reason, false, "微信登录态失效或被踢，请先调用 login_status 并在桌面 GUI 重新扫码登录"
+	case "host_exited":
+		return "host_exited", false, "宿主/观测进程提前退出；若在受限沙箱内运行，请先在桌面手动启动主 wmpf-gui.exe 再接入"
+	case "observer_failed", "login_failed":
+		return reason, true, "观测器或本次自动登录临时失败，请检查账号在线状态后重试 launch"
+	default:
+		if strings.Contains(errText, "未登录") || strings.Contains(errText, "login_required") {
+			return "login_required", false, "请先在桌面 GUI 扫码登录账号后重试"
+		}
+		return "launch_failed", true, "启动失败，请结合 error 详情排查或重试 launch"
 	}
 }
 
@@ -1769,7 +1811,13 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 				_, _ = sh.SetAppWindowHidden(sid, target, true)
 			}
 		}
+		restartBad, _ := args["restart_on_bad_preload"].(bool)
+		restartAny, _ := args["restart_on_failure"].(bool)
+		allowRestart := restartBad || restartAny
 		result, err := launchOnce()
+		if err != nil && allowRestart && isTransientNetworkText(err.Error()) && ctx.Err() == nil {
+			result, err = launchOnce()
+		}
 		if err == nil {
 			s.bindClientSession(ctx, sessionID(result))
 			if twoHop {
@@ -1778,6 +1826,22 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		}
 		waitReady, _ := args["wait_ready"].(bool)
 		if err != nil || (!waitReady && !twoHop) {
+			if err != nil {
+				code, retriable, hint := launchFailureMeta("session_error", err.Error())
+				payload := map[string]any{
+					"ok":             false,
+					"code":           code,
+					"failure_reason": "session_error",
+					"retriable":      retriable,
+					"restarted":      allowRestart && isTransientNetworkText(err.Error()),
+					"error":          err.Error(),
+					"hint":           hint,
+				}
+				if twoHop {
+					payload = annotateLaunch(payload, target, hop).(map[string]any)
+				}
+				return payload, err
+			}
 			if twoHop {
 				result = annotateLaunch(result, target, hop)
 			}
@@ -1819,9 +1883,6 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			}
 			return row, jumpErr
 		}
-		restartBad, _ := args["restart_on_bad_preload"].(bool)
-		restartAny, _ := args["restart_on_failure"].(bool)
-		allowRestart := restartBad || restartAny
 		firstSID := sessionID(result)
 		ready, err := s.waitForReady(ctx, firstSID, twoHop, allowRestart)
 		if err == nil {
@@ -1841,15 +1902,36 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return ""
 		}
 		reason := failureReasonOf(err)
-		withReason := func(v any, e error) (any, error) {
+		withReason := func(v any, e error, didRestart bool) (any, error) {
 			r := failureReasonOf(e)
 			if r == "" {
 				r = reason
 			}
+			errText := ""
+			if e != nil {
+				errText = e.Error()
+			}
+			code, retriable, hint := launchFailureMeta(r, errText)
 			if row, ok := v.(map[string]any); ok {
+				row["ok"] = false
+				row["code"] = code
 				row["failure_reason"] = r
+				row["retriable"] = retriable
+				row["restarted"] = didRestart
+				row["hint"] = hint
+				if errText != "" {
+					row["error"] = errText
+				}
 			} else if e != nil {
-				v = map[string]any{"ok": false, "failure_reason": r, "error": e.Error()}
+				v = map[string]any{
+					"ok":             false,
+					"code":           code,
+					"failure_reason": r,
+					"retriable":      retriable,
+					"restarted":      didRestart,
+					"error":          errText,
+					"hint":           hint,
+				}
 			}
 			if twoHop {
 				v = annotateLaunch(v, target, hop)
@@ -1859,13 +1941,13 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 		// Always close and clean up the failed first session before either
 		// returning the error or starting a clean retry attempt.
 		s.cleanupFailedSession(firstSID)
-		shouldRestart := allowRestart && recoverableReadyFailure(reason) && ctx.Err() == nil
+		shouldRestart := allowRestart && recoverableReadyFailureWithDetail(reason, err.Error()) && ctx.Err() == nil
 		if !shouldRestart {
-			return withReason(ready, err)
+			return withReason(ready, err, false)
 		}
 		result, err = launchOnce()
 		if err != nil {
-			return withReason(result, err)
+			return withReason(result, err, true)
 		}
 		secondSID := sessionID(result)
 		if secondSID != "" {
@@ -1886,7 +1968,7 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 			return ready, err
 		}
 		s.cleanupFailedSession(secondSID)
-		return withReason(ready, err)
+		return withReason(ready, err, true)
 	case "close_runtime":
 		if boolean(args, "all") {
 			if s.Runtime == nil {

@@ -218,3 +218,45 @@ func TestDrawCoordinateGridAndBitmapTag(t *testing.T) {
 		t.Fatalf("expected red tag background at (21,41), got %+v", px)
 	}
 }
+
+func TestSummarizeBusinessEndpointsClosedAccounting(t *testing.T) {
+	records := []netdb.Record{
+		{RequestID: "1", URL: "", Method: "GET", ResourceType: "Other"},
+		{RequestID: "2", URL: "data:image/png;base64,AAAA", Method: "GET", ResourceType: "Other"},
+		{RequestID: "3", URL: "wxfile://usr/cache.bin", Method: "GET", ResourceType: "Other"},
+		{RequestID: "4", URL: "https://cdn.example.com/a.png", Method: "GET", ResourceType: "Image"},
+		{RequestID: "5", URL: "https://api.datanexus.qq.com/report", Method: "POST", ResourceType: "XHR"},
+		{RequestID: "6", URL: "https://api.biz.example.com/v1/order?id=1", Method: "POST", ResourceType: "XHR", Status: 200},
+		{RequestID: "7", URL: "https://api.biz.example.com/v1/order?id=2", Method: "POST", ResourceType: "XHR", Status: 200},
+	}
+	eps, kept, filtered := summarizeBusinessEndpoints(records, false, 40)
+	if kept+filtered != len(records) {
+		t.Fatalf("accounting mismatch: kept(%d) + filtered(%d) != total(%d)", kept, filtered, len(records))
+	}
+	if kept != 2 || filtered != 5 || len(eps) != 1 {
+		t.Fatalf("expected kept=2 filtered=5 unique=1, got kept=%d filtered=%d unique=%d", kept, filtered, len(eps))
+	}
+}
+
+func TestLaunchFailureMetaAndRecoverability(t *testing.T) {
+	if !recoverableReadyFailureWithDetail("session_error", `Post "https://yybadaccess.3g.qq.com/pc_yyb_client/pcyyb_get_app_detail": EOF`) {
+		t.Fatal("transient upstream EOF must be recoverable")
+	}
+	if !recoverableReadyFailureWithDetail("preload_only", "preload-5") {
+		t.Fatal("preload_only must be recoverable")
+	}
+	if !recoverableReadyFailureWithDetail("host_reset", "host.applet_event code=200") {
+		t.Fatal("host_reset must be recoverable")
+	}
+	if recoverableReadyFailureWithDetail("login_required", "error_code=-10") {
+		t.Fatal("login_required must NOT be recoverable")
+	}
+	code, retriable, hint := launchFailureMeta("session_error", "context deadline exceeded")
+	if code != "upstream_network_timeout" || !retriable || hint == "" {
+		t.Fatalf("unexpected upstream timeout meta: code=%q retriable=%v hint=%q", code, retriable, hint)
+	}
+	code2, retriable2, _ := launchFailureMeta("login_required", "error_code=-10")
+	if code2 != "login_required" || retriable2 {
+		t.Fatalf("unexpected login_required meta: code=%q retriable=%v", code2, retriable2)
+	}
+}

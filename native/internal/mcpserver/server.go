@@ -27,6 +27,24 @@ func sessionClientKey(sess *mcp.ServerSession) string {
 
 func result(value any, err error) *mcp.CallToolResult {
 	if err != nil {
+		if value != nil {
+			if raw, e := json.Marshal(value); e == nil {
+				var structured map[string]any
+				if json.Unmarshal(raw, &structured) == nil && len(structured) > 0 {
+					structured["ok"] = false
+					if _, hasErr := structured["error"]; !hasErr {
+						structured["error"] = err.Error()
+					}
+					if enriched, me := json.Marshal(structured); me == nil {
+						return &mcp.CallToolResult{
+							IsError:           true,
+							Content:           []mcp.Content{&mcp.TextContent{Text: string(enriched)}},
+							StructuredContent: structured,
+						}
+					}
+				}
+			}
+		}
 		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}
 	}
 	raw, e := json.Marshal(value)

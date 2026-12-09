@@ -308,6 +308,11 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 		"annotated_count": annotatedCount,
 		"grid_overlay":    drawGrid,
 	}
+	if drawGrid {
+		out["grid_coord_space"] = out["coord_space"]
+		out["grid_step_px"] = 100
+		out["grid_note"] = "网格刻度已在缩放前按原始窗口坐标绘制，直接读取标尺数字传给 tap_xy(coord_space='" + str(out, "coord_space") + "') 即可，无需再乘除 scale"
+	}
 	if contentRect != nil {
 		out["content_rect"] = contentRect
 	}

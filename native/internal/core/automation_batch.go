@@ -128,6 +128,12 @@ func (s *Service) appletBatch(ctx context.Context, args map[string]any) (any, er
 		if errText := str(resMap, "error"); errText != "" {
 			compact["error"] = errText
 		}
+		if code := str(resMap, "code"); code != "" {
+			compact["code"] = code
+		}
+		if hint := str(resMap, "hint"); hint != "" {
+			compact["hint"] = hint
+		}
 		if ct, ok := resMap["causal_trace"].(map[string]any); ok {
 			if rm, ok := ct["route"].(map[string]any); ok {
 				if routeStart == "" {
@@ -202,8 +208,9 @@ func (s *Service) appletBatch(ctx context.Context, args map[string]any) (any, er
 }
 
 // summarizeBusinessEndpoints groups persisted network records by (method, host,
-// path), filtering static assets and analytics telemetry by default.
-func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEndpoints int) ([]map[string]any, int) {
+// path), filtering static assets, analytics telemetry, and non-HTTP/empty URLs
+// by default. Invariant: kept + filtered == len(records).
+func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEndpoints int) ([]map[string]any, int, int) {
 	if maxEndpoints <= 0 {
 		maxEndpoints = 40
 	}
@@ -219,9 +226,11 @@ func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEn
 	}
 	groups := map[string]*agg{}
 	order := []string{}
+	kept := 0
 	filtered := 0
 	for _, r := range records {
 		if r.URL == "" {
+			filtered++
 			continue
 		}
 		if !includeNoise && isNoiseRequest(r.URL, r.ResourceType) {
@@ -229,7 +238,8 @@ func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEn
 			continue
 		}
 		u, err := url.Parse(r.URL)
-		if err != nil {
+		if err != nil || (!includeNoise && (u.Scheme != "http" && u.Scheme != "https" || u.Hostname() == "")) {
+			filtered++
 			continue
 		}
 		method := strings.ToUpper(strings.TrimSpace(r.Method))
@@ -237,6 +247,9 @@ func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEn
 			method = "GET"
 		}
 		host := strings.ToLower(u.Hostname())
+		if host == "" {
+			host = u.Scheme
+		}
 		p := u.Path
 		if p == "" {
 			p = "/"
@@ -257,6 +270,7 @@ func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEn
 			order = append(order, key)
 		}
 		g.count++
+		kept++
 		if r.Status > 0 {
 			g.statuses[r.Status] = true
 		}
@@ -293,7 +307,7 @@ func summarizeBusinessEndpoints(records []netdb.Record, includeNoise bool, maxEn
 			"sample_url":        g.sampleURL,
 		})
 	}
-	return out, filtered
+	return out, kept, filtered
 }
 
 // appletRecon delivers a one-shot combined intelligence snapshot (live runtime
@@ -337,6 +351,8 @@ func (s *Service) appletRecon(ctx context.Context, args map[string]any) (any, er
 
 	// Collect fresh network events and build deduplicated business API surface.
 	endpoints := []map[string]any{}
+	sampledRequests := 0
+	keptRequests := 0
 	filteredNoise := 0
 	totalCaptured := 0
 	if store := s.networkStore(); store != nil {
@@ -350,7 +366,8 @@ func (s *Service) appletRecon(ctx context.Context, args map[string]any) (any, er
 		})
 		if lerr == nil {
 			totalCaptured = total
-			endpoints, filteredNoise = summarizeBusinessEndpoints(recs, boolean(args, "include_noise"), maxEndpoints)
+			sampledRequests = len(recs)
+			endpoints, keptRequests, filteredNoise = summarizeBusinessEndpoints(recs, boolean(args, "include_noise"), maxEndpoints)
 		}
 	}
 
@@ -372,6 +389,8 @@ func (s *Service) appletRecon(ctx context.Context, args map[string]any) (any, er
 		"source_readiness": readiness,
 		"api_surface": map[string]any{
 			"total_captured":          totalCaptured,
+			"sampled_requests":        sampledRequests,
+			"kept_requests":           keptRequests,
 			"filtered_noise_requests": filteredNoise,
 			"unique_endpoints":        len(endpoints),
 			"endpoints":               endpoints,

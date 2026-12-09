@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -46,6 +47,12 @@ type cachedListing struct {
 	at  time.Time
 }
 
+type listingFlight struct {
+	done chan struct{}
+	row  Listing
+	err  error
+}
+
 const listingCacheTTL = 10 * time.Minute
 
 type Client struct {
@@ -57,10 +64,27 @@ type Client struct {
 	recentRefreshes map[string]recentRefresh
 	listingMu       sync.Mutex
 	listingCache    map[string]cachedListing
+	listingInFlight map[string]*listingFlight
+}
+
+func newLaunchHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 nil,
+			DialContext:           dialer.DialContext,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 10 * time.Second,
+			IdleConnTimeout:       30 * time.Second,
+			ForceAttemptHTTP2:     false,
+		},
+		Timeout:       14 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 }
 
 func New(a *account.Client) *Client {
-	c := &Client{HTTP: account.HTTPClient(25 * time.Second), Endpoint: "https://yybadaccess.3g.qq.com"}
+	c := &Client{HTTP: newLaunchHTTPClient(), Endpoint: "https://yybadaccess.3g.qq.com"}
 	if a != nil {
 		c.Session = a.Session
 	}
@@ -111,7 +135,9 @@ func (c *Client) post(ctx context.Context, session account.Session, path string,
 	// (4xx / non-zero code) are returned immediately: retrying them is useless.
 	var res *http.Response
 	var err error
-	for attempt := 0; attempt < 3; attempt++ {
+	const maxAttempts = 4
+	backoffs := []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, 800 * time.Millisecond}
+	for attempt := 0; attempt < maxAttempts; attempt++ {
 		req, rerr := http.NewRequestWithContext(ctx, "POST", c.Endpoint+path, bytes.NewReader(raw))
 		if rerr != nil {
 			return nil, errors.New("启动请求地址无效")
@@ -143,16 +169,17 @@ func (c *Client) post(ctx context.Context, session account.Session, path string,
 		if res != nil {
 			res.Body.Close()
 		}
-		if attempt == 2 {
+		if attempt == maxAttempts-1 {
 			if err != nil {
-				return nil, fmt.Errorf("启动服务连接失败或请求超时（重试3次）: %w", err)
+				return nil, fmt.Errorf("启动服务连接失败或请求超时（重试%d次）: %w", maxAttempts, err)
 			}
-			return nil, fmt.Errorf("启动服务 HTTP %d（重试3次）", res.StatusCode)
+			return nil, fmt.Errorf("启动服务 HTTP %d（重试%d次）", res.StatusCode, maxAttempts)
 		}
+		wait := backoffs[min(attempt, len(backoffs)-1)]
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
+		case <-time.After(wait):
 		}
 	}
 	defer res.Body.Close()
@@ -463,12 +490,39 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 			return entry.row, nil
 		}
 	}
+	if c.listingInFlight == nil {
+		c.listingInFlight = map[string]*listingFlight{}
+	}
+	if flight, ok := c.listingInFlight[id]; ok {
+		c.listingMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.row, flight.err
+		case <-ctx.Done():
+			return out, ctx.Err()
+		}
+	}
+	flight := &listingFlight{done: make(chan struct{})}
+	c.listingInFlight[id] = flight
 	c.listingMu.Unlock()
+
+	var fetchErr error
+	defer func() {
+		flight.row = out
+		flight.err = fetchErr
+		c.listingMu.Lock()
+		delete(c.listingInFlight, id)
+		close(flight.done)
+		c.listingMu.Unlock()
+	}()
+
 	if c.Session == nil {
-		return out, errors.New("登录服务尚未配置")
+		fetchErr = errors.New("登录服务尚未配置")
+		return out, fetchErr
 	}
 	session, err := c.Session(ctx)
 	if err != nil {
+		fetchErr = err
 		return out, err
 	}
 	detail, err := c.post(ctx, session, "/pc_yyb_client/pcyyb_get_app_detail", map[string]any{
@@ -476,11 +530,13 @@ func (c *Client) ClassifyApp(ctx context.Context, id string) (Listing, error) {
 		"pkg_name": id,
 	}, "pc_yyb", "", "")
 	if err != nil {
+		fetchErr = err
 		return out, err
 	}
 	code, hasCode := detail["code"]
 	if hasCode && integer(code) != 0 {
-		return out, fmt.Errorf("应用宝详情请求失败：code=%v", code)
+		fetchErr = fmt.Errorf("应用宝详情请求失败：code=%v", code)
+		return out, fetchErr
 	}
 	var info map[string]any
 	apps := object(object(detail["data"])["apps"])
