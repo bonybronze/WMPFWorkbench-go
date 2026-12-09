@@ -103,7 +103,7 @@ Process.attachModuleObserver({onAdded(m) {
                 const r = this.runtime;
                 const info = runtimeInfo(r);
                 if (!(ret.toUInt32() & 255) || info.preload !== 0 || !info.version ||
-                    !/^wx[0-9a-f]{16}$/.test(info.appid) || started.has(r.toString())) return;
+                    !/^wx[0-9a-f]{16}$/.test(info.appid)) return;
                 const container = r.add(1512).readPointer();
                 if (container.isNull() || !container.add(64).readPointer().equals(r))
                     throw new Error('Runtime/container identity mismatch');
@@ -113,10 +113,15 @@ Process.attachModuleObserver({onAdded(m) {
                 const server = r.add(1480).readPointer();
                 if (contents.isNull() || server.isNull() || !server.add(8).readPointer().equals(r))
                     throw new Error('Runtime/server identity mismatch');
-                const routed = applyTargetUrl(r, info.appid);
                 const oldMode = server.add(41).readU8();
+                const activationKey = r.toString() + '|' + server.toString() + '|' + info.appid;
+                // Deduplicate repeated callbacks on the same active runtime while
+                // allowing warm-host reuse when PartitionAlloc recycles a freed
+                // runtime pointer address for a subsequent mini-program.
+                if (oldMode === 1 && started.has(activationKey)) return;
+                const routed = applyTargetUrl(r, info.appid);
                 server.add(41).writeU8(1);
-                started.add(r.toString());
+                started.add(activationKey);
                 emit('debug.activate_reused', Object.assign(info, {server:server.toString(),
                     container:container.toString(), contents:contents.toString(), old_mode:oldMode,
                     target_port: routed.port, target_url: routed.url}));

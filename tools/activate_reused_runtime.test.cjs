@@ -302,3 +302,74 @@ test('routes different appids to distinct target ports via launchConfig.portRout
     assert.equal(memory.get(`rtF+${0x258}:utf8`), 'ws://127.0.0.1:9429');
     assert.equal(closedCount, 3);
 });
+
+test('activates a subsequent warm-host mini-program allocated at a recycled runtime pointer address', () => {
+    const memory = new Map();
+    const callbacks = new Map();
+    const events = [];
+    const starts = [];
+    let currentInfo = { appid: 'wxaaaaaaaaaaaaaaaa', version: 413, preload: 0 };
+    function pointer(id, offset = 0) {
+        return {
+            id,
+            offset,
+            add(n) { return pointer(id, offset + n); },
+            readPointer() { return memory.get(`${id}+${offset}`) || null; },
+            readU8() { return memory.get(`${id}+${offset}`) || 0; },
+            readS8() { return memory.get(`${id}+${offset}`) || 0; },
+            writeU8(value) { memory.set(`${id}+${offset}`, value); },
+            writeS8(value) { memory.set(`${id}+${offset}`, value); },
+            writeUtf8String(value) { memory.set(`${id}+${offset}:utf8`, value); },
+            isNull() { return false; },
+            equals(other) { return other?.id === id && other?.offset === offset; },
+            toString() { return `${id}+${offset}`; },
+        };
+    }
+
+    const runtime = pointer('runtime-slot');
+    const server1 = pointer('server1');
+    const server2 = pointer('server2');
+    const container = pointer('container');
+    const tab = pointer('tab');
+    const contents = pointer('contents');
+    memory.set('runtime-slot+1480', server1);
+    memory.set('runtime-slot+1512', container);
+    memory.set('server1+8', runtime);
+    memory.set('server1+41', 0);
+    memory.set('container+64', runtime);
+    memory.set('container+88', tab);
+    memory.set('tab+56', contents);
+
+    const module = { name: 'flue.dll', base: pointer('base') };
+    const context = {
+        launchConfig: { appid: 'wxaaaaaaaaaaaaaaaa', targetPort: 9421 },
+        runtimeInfo: () => currentInfo,
+        Process: { attachModuleObserver: observer => observer.onAdded(module) },
+        NativeFunction: function() { return (...args) => starts.push(args); },
+        Interceptor: { attach(address, value) { callbacks.set(address.offset, value); } },
+        emit(name, payload) { events.push({ name, payload }); },
+        Set, Object, Error, Number, String,
+    };
+
+    vm.runInNewContext(script, context, { filename: scriptPath });
+    const reuseHook = callbacks.get(0x25ac620);
+
+    // First mini-program activates once (duplicate callback deduplicated).
+    reuseHook.onEnter([runtime]);
+    reuseHook.onLeave({ toUInt32: () => 1 });
+    reuseHook.onEnter([runtime]);
+    reuseHook.onLeave({ toUInt32: () => 1 });
+    assert.equal(starts.length, 1);
+
+    // Applet 1 closes; heap recycles the exact same runtime pointer address for Applet 2.
+    currentInfo = { appid: 'wxbbbbbbbbbbbbbbbb', version: 414, preload: 0 };
+    memory.set('runtime-slot+1480', server2);
+    memory.set('server2+8', runtime);
+    memory.set('server2+41', 0);
+
+    reuseHook.onEnter([runtime]);
+    reuseHook.onLeave({ toUInt32: () => 1 });
+    assert.equal(starts.length, 2);
+    assert.equal(starts[1][0].id, 'server2');
+    assert.equal(events.filter(e => e.name === 'debug.activate_reused').length, 2);
+});
