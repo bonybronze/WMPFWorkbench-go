@@ -568,6 +568,151 @@ func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAu
 	return res, nil
 }
 
+func ensureInputFocusedJS(localX, localY float64) string {
+	return fmt.Sprintf(`(() => {
+  const lx = %f, ly = %f;
+  const appFrame = document.querySelector('iframe[name=appContext]');
+  const aw = (appFrame && appFrame.contentWindow) || window;
+  const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
+  const top = pages.length ? pages[pages.length - 1] : null;
+  const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
+  let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : document.querySelector('iframe.page_frame');
+  const d = pf && pf.contentDocument;
+  if (!d) return { focused: false, tag: '' };
+  const deepActive = () => {
+    let ae = d.activeElement;
+    while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+    return ae;
+  };
+  const isEditable = el => {
+    if (!el) return false;
+    const t = (el.tagName || '').toLowerCase();
+    return t === 'input' || t === 'textarea' || el.isContentEditable;
+  };
+  let ae = deepActive();
+  if (isEditable(ae)) return { focused: true, tag: ae.tagName.toLowerCase() };
+
+  const findInnerInput = root => {
+    if (!root) return null;
+    if (isEditable(root)) return root;
+    if (root.shadowRoot) {
+      const inner = findInnerInput(root.shadowRoot);
+      if (inner) return inner;
+    }
+    if (root.querySelector) {
+      const direct = root.querySelector('input, textarea');
+      if (direct) return direct;
+      const all = root.querySelectorAll('*');
+      for (const c of all) {
+        if (c.shadowRoot) {
+          const hit = findInnerInput(c.shadowRoot);
+          if (hit) return hit;
+        }
+      }
+    }
+    return null;
+  };
+
+  let hit = d.elementFromPoint(lx, ly);
+  let target = null;
+  let cur = hit;
+  for (let i = 0; cur && i < 6; i++) {
+    target = findInnerInput(cur);
+    if (target) break;
+    const tag = (cur.tagName || '').toLowerCase();
+    if (tag === 'wx-input' || tag === 'wx-textarea') {
+      try { cur.click(); } catch (e) {}
+      target = findInnerInput(cur);
+      if (target) break;
+    }
+    cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host);
+  }
+  if (target) {
+    try { target.focus(); } catch (e) {}
+    try { target.click(); } catch (e) {}
+  }
+  ae = deepActive();
+  return { focused: isEditable(ae), tag: ae ? (ae.tagName || '').toLowerCase() : '' };
+})()`, localX, localY)
+}
+
+func syncAndReadbackInputJS(expectedValue string, submit bool) string {
+	return fmt.Sprintf(`(() => {
+  const expected = %s;
+  const doSubmit = %t;
+  const appFrame = document.querySelector('iframe[name=appContext]');
+  const aw = (appFrame && appFrame.contentWindow) || window;
+  const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
+  const top = pages.length ? pages[pages.length - 1] : null;
+  const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
+  let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : document.querySelector('iframe.page_frame');
+  const d = pf && pf.contentDocument;
+  const w = pf && pf.contentWindow;
+  if (!d) return { value: '', tag: '', synced: false };
+
+  let ae = d.activeElement;
+  while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
+  if (!ae) return { value: '', tag: '', synced: false };
+  const tag = (ae.tagName || '').toLowerCase();
+  const isInput = tag === 'input' || tag === 'textarea';
+  if (!isInput) return { value: '', tag: tag, synced: false };
+
+  // Ensure the DOM input holds expected value (fallback if insertText missed).
+  if (String(ae.value != null ? ae.value : '') !== expected) {
+    try {
+      const proto = tag === 'textarea' ? w.HTMLTextAreaElement.prototype : w.HTMLInputElement.prototype;
+      const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (desc && desc.set) desc.set.call(ae, expected);
+      else ae.value = expected;
+    } catch (e) {
+      ae.value = expected;
+    }
+  }
+
+  // Dispatch standard InputEvent/Event so Exparser <wx-input> / uni-app v-model / Taro sync to AppService page.data.
+  let dispatched = false;
+  try {
+    const ie = new w.InputEvent('input', { bubbles: true, composed: true, cancelable: false, data: expected, inputType: 'insertText' });
+    ae.dispatchEvent(ie);
+    dispatched = true;
+  } catch (e) {
+    try {
+      ae.dispatchEvent(new w.Event('input', { bubbles: true, composed: true }));
+      dispatched = true;
+    } catch (_) {}
+  }
+  try {
+    ae.dispatchEvent(new w.Event('change', { bubbles: true, composed: true }));
+  } catch (e) {}
+
+  // Also notify enclosing wx-input / wx-textarea Exparser element if present.
+  let host = ae;
+  for (let i = 0; host && i < 6; i++) {
+    const ht = (host.tagName || '').toLowerCase();
+    if (ht === 'wx-input' || ht === 'wx-textarea') {
+      try {
+        if (host.__wxElement && typeof host.__wxElement.triggerEvent === 'function') {
+          host.__wxElement.triggerEvent('input', { value: expected, cursor: expected.length, keyCode: 0 });
+          if (doSubmit) {
+            host.__wxElement.triggerEvent('confirm', { value: expected });
+          }
+        }
+      } catch (e) {}
+      try {
+        host.dispatchEvent(new w.CustomEvent('input', { bubbles: true, composed: true, detail: { value: expected, cursor: expected.length, keyCode: 0 } }));
+        if (doSubmit) {
+          host.dispatchEvent(new w.CustomEvent('confirm', { bubbles: true, composed: true, detail: { value: expected } }));
+        }
+      } catch (e) {}
+      break;
+    }
+    host = host.parentElement || (host.getRootNode && host.getRootNode().host);
+  }
+
+  return { value: String(ae.value != null ? ae.value : ''), tag: tag, synced: dispatched };
+})()`, jsString(expectedValue), submit)
+}
+
 func (s *Service) actInput(ctx context.Context, conn *cdp.Session, auto *SessionAutomation, beforeSnap causalSnap, args map[string]any) (map[string]any, error) {
 	value, hasVal := args["value"].(string)
 	if !hasVal {
@@ -587,7 +732,41 @@ func (s *Service) actInput(ctx context.Context, conn *cdp.Session, auto *Session
 	if tapRes == nil || tapRes["ok"] != true {
 		return tapRes, nil
 	}
-	time.Sleep(60 * time.Millisecond)
+	time.Sleep(80 * time.Millisecond)
+
+	// Extract local coordinates within the page-frame (best-effort) and ensure
+	// the inner <input>/<textarea> actually holds focus before inserting text.
+	var tapX, tapY float64
+	if pt, ok := tapRes["point"].(map[string]any); ok {
+		tapX, _ = pt["x"].(float64)
+		tapY, _ = pt["y"].(float64)
+	}
+	localX, localY := tapX, tapY
+	if rc, ok := tapRes["rect"].(map[string]any); ok {
+		rx, _ := rc["x"].(float64)
+		ry, _ := rc["y"].(float64)
+		rw, _ := rc["w"].(float64)
+		rh, _ := rc["h"].(float64)
+		if rw > 0 && rh > 0 {
+			localX, localY = rx+rw/2, ry+rh/2
+		}
+	} else if ref := strings.TrimSpace(str(args, "ref")); ref != "" {
+		if r, _, ok := auto.getRef(ref); ok {
+			localX, localY = r.X+r.W/2, r.Y+r.H/2
+		}
+	}
+
+	var focusRes struct {
+		Focused bool   `json:"focused"`
+		Tag     string `json:"tag"`
+	}
+	_ = evalJSON(ctx, conn, 0, ensureInputFocusedJS(localX, localY), false, &focusRes)
+	if !focusRes.Focused && tapX > 0 && tapY > 0 {
+		// One retry click in case the first tap only woke up <wx-input>'s inner native <input>.
+		_ = dispatchCDPMouseClick(ctx, conn, tapX, tapY)
+		time.Sleep(100 * time.Millisecond)
+		_ = evalJSON(ctx, conn, 0, ensureInputFocusedJS(localX, localY), false, &focusRes)
+	}
 
 	if clearFirst {
 		// Select all (Ctrl+A) then Backspace via CDP Input events.
@@ -610,6 +789,16 @@ func (s *Service) actInput(ctx context.Context, conn *cdp.Session, auto *Session
 			return nil, err
 		}
 	}
+	time.Sleep(40 * time.Millisecond)
+
+	// Dispatch input/change events so Exparser / uni-app / Taro sync to AppService page.data,
+	// and read back the focused input's actual value.
+	var readback struct {
+		Value  string `json:"value"`
+		Tag    string `json:"tag"`
+		Synced bool   `json:"synced"`
+	}
+	_ = evalJSON(ctx, conn, 0, syncAndReadbackInputJS(value, submit), false, &readback)
 
 	if submit {
 		time.Sleep(40 * time.Millisecond)
@@ -621,30 +810,27 @@ func (s *Service) actInput(ctx context.Context, conn *cdp.Session, auto *Session
 		}, "")
 	}
 
-	// Read back the focused input's actual value so caller gets verifiable feedback.
-	var readback struct {
-		Value string `json:"value"`
-		Tag   string `json:"tag"`
+	// Never report fake ok:true when input failed to focus or write a non-empty value.
+	isInputTag := readback.Tag == "input" || readback.Tag == "textarea"
+	if !isInputTag || (value != "" && readback.Value == "") {
+		return map[string]any{
+			"ok":             false,
+			"code":           "input_not_focused",
+			"error":          fmt.Sprintf("输入框未成功获焦或未写入值（readback_tag=%q, readback_value=%q）", readback.Tag, readback.Value),
+			"input_value":    value,
+			"readback_value": readback.Value,
+			"readback_tag":   readback.Tag,
+			"submitted":      submit,
+			"point":          tapRes["point"],
+		}, nil
 	}
-	_ = evalJSON(ctx, conn, 0, `(() => {
-  const appFrame = document.querySelector('iframe[name=appContext]');
-  const aw = (appFrame && appFrame.contentWindow) || window;
-  const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
-  const top = pages.length ? pages[pages.length - 1] : null;
-  const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
-  let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : document.querySelector('iframe.page_frame');
-  const d = pf && pf.contentDocument;
-  let ae = d && d.activeElement;
-  while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
-  if (!ae) return { value: '', tag: '' };
-  return { value: String(ae.value != null ? ae.value : ''), tag: ae.tagName.toLowerCase() };
-})()`, false, &readback)
 
 	return map[string]any{
 		"ok":             true,
 		"input_value":    value,
 		"readback_value": readback.Value,
 		"readback_tag":   readback.Tag,
+		"event_synced":   readback.Synced,
 		"submitted":      submit,
 		"point":          tapRes["point"],
 	}, nil

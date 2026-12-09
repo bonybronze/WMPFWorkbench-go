@@ -7,9 +7,13 @@ package core
 const automationDialogInstallJS = `(() => {
   const f = document.querySelector('iframe[name=appContext]');
   const w = (f && f.contentWindow) || window;
-  if (!w || !w.wx) return { ok: false, error: 'appContext wx missing' };
+  const bridge = (w && w.WeixinJSBridge && typeof w.WeixinJSBridge.invoke === 'function')
+    ? w.WeixinJSBridge
+    : ((window.WeixinJSBridge && typeof window.WeixinJSBridge.invoke === 'function') ? window.WeixinJSBridge : null);
+  if (!w || (!w.wx && !bridge)) return { ok: false, error: 'appContext wx/bridge missing' };
   const st = w.__wmpfAutoDialog || (w.__wmpfAutoDialog = {
     installed: false,
+    bridgeHooked: false,
     seq: 0,
     policy: { modal: 'observe', action_sheet: 'observe', authorize: 'observe', privacy: 'observe' },
     events: []
@@ -21,84 +25,146 @@ const automationDialogInstallJS = `(() => {
   };
   if (!st.installed) {
     st.installed = true;
+    // Hook at WeixinJSBridge.invoke so framework-cached wrappers (uni.showModal, Taro,
+    // closed-over wx.showModal references, and internal modals) are all captured & controlled.
+    if (bridge && !bridge.__wmpfAutoDialogWrapped) {
+      const origInvoke = bridge.invoke.bind(bridge);
+      bridge.__wmpfAutoDialogWrapped = true;
+      st.bridgeHooked = true;
+      bridge.invoke = function(api, args, cb) {
+        const a = args && typeof args === 'object' ? args : {};
+        if (api === 'showToast') {
+          push('toast', { title: a.title || '', icon: a.icon || '', via: 'bridge' });
+          return origInvoke(api, args, cb);
+        }
+        if (api === 'showModal') {
+          const pol = st.policy.modal || 'observe';
+          push('modal', { title: a.title || '', content: a.content || '', policy: pol, via: 'bridge' });
+          if (pol === 'confirm' || pol === 'cancel') {
+            const res = { confirm: pol === 'confirm', cancel: pol === 'cancel', errMsg: 'showModal:ok' };
+            setTimeout(() => { try { if (typeof cb === 'function') cb(res); } catch (e) {} }, 10);
+            return;
+          }
+          return origInvoke(api, args, cb);
+        }
+        if (api === 'showActionSheet') {
+          const items = Array.isArray(a.itemList) ? a.itemList : [];
+          const pol = st.policy.action_sheet || 'observe';
+          push('action_sheet', { items: items, policy: pol, via: 'bridge' });
+          if (pol === 'cancel') {
+            const err = { errMsg: 'showActionSheet:fail cancel' };
+            setTimeout(() => { try { if (typeof cb === 'function') cb(err); } catch (e) {} }, 10);
+            return;
+          }
+          if (pol.indexOf('index:') === 0) {
+            const idx = parseInt(pol.slice(6), 10) || 0;
+            const res = { tapIndex: idx, errMsg: 'showActionSheet:ok' };
+            setTimeout(() => { try { if (typeof cb === 'function') cb(res); } catch (e) {} }, 10);
+            return;
+          }
+          return origInvoke(api, args, cb);
+        }
+        if (api === 'authorize') {
+          const scope = a.scope || '';
+          const pol = st.policy.authorize || 'observe';
+          push('authorize', { scope: scope, policy: pol, via: 'bridge' });
+          if (pol === 'allow') {
+            const res = { errMsg: 'authorize:ok' };
+            setTimeout(() => { try { if (typeof cb === 'function') cb(res); } catch (e) {} }, 10);
+            return;
+          }
+          if (pol === 'deny') {
+            const err = { errMsg: 'authorize:fail auth deny' };
+            setTimeout(() => { try { if (typeof cb === 'function') cb(err); } catch (e) {} }, 10);
+            return;
+          }
+          return origInvoke(api, args, cb);
+        }
+        return origInvoke(api, args, cb);
+      };
+    }
+
     const wx = w.wx;
-    if (typeof wx.showToast === 'function') {
-      const orig = wx.showToast.bind(wx);
-      wx.showToast = function(opts) {
-        push('toast', { title: (opts && opts.title) || '', icon: (opts && opts.icon) || '' });
-        return orig(opts);
-      };
+    // Fallback to wx.* wrappers only when WeixinJSBridge.invoke was unavailable.
+    if (wx && !st.bridgeHooked) {
+      if (typeof wx.showToast === 'function') {
+        const orig = wx.showToast.bind(wx);
+        wx.showToast = function(opts) {
+          push('toast', { title: (opts && opts.title) || '', icon: (opts && opts.icon) || '' });
+          return orig(opts);
+        };
+      }
+      if (typeof wx.showModal === 'function') {
+        const orig = wx.showModal.bind(wx);
+        wx.showModal = function(opts) {
+          const title = (opts && opts.title) || '';
+          const content = (opts && opts.content) || '';
+          const pol = st.policy.modal || 'observe';
+          push('modal', { title: title, content: content, policy: pol });
+          if (pol === 'confirm' || pol === 'cancel') {
+            const res = { confirm: pol === 'confirm', cancel: pol === 'cancel', errMsg: 'showModal:ok' };
+            setTimeout(() => {
+              try { if (opts && typeof opts.success === 'function') opts.success(res); } catch (e) {}
+              try { if (opts && typeof opts.complete === 'function') opts.complete(res); } catch (e) {}
+            }, 10);
+            return Promise.resolve(res);
+          }
+          return orig(opts);
+        };
+      }
+      if (typeof wx.showActionSheet === 'function') {
+        const orig = wx.showActionSheet.bind(wx);
+        wx.showActionSheet = function(opts) {
+          const items = (opts && Array.isArray(opts.itemList)) ? opts.itemList : [];
+          const pol = st.policy.action_sheet || 'observe';
+          push('action_sheet', { items: items, policy: pol });
+          if (pol === 'cancel') {
+            const err = { errMsg: 'showActionSheet:fail cancel' };
+            setTimeout(() => {
+              try { if (opts && typeof opts.fail === 'function') opts.fail(err); } catch (e) {}
+              try { if (opts && typeof opts.complete === 'function') opts.complete(err); } catch (e) {}
+            }, 10);
+            return Promise.reject(err);
+          }
+          if (pol.indexOf('index:') === 0) {
+            const idx = parseInt(pol.slice(6), 10) || 0;
+            const res = { tapIndex: idx, errMsg: 'showActionSheet:ok' };
+            setTimeout(() => {
+              try { if (opts && typeof opts.success === 'function') opts.success(res); } catch (e) {}
+              try { if (opts && typeof opts.complete === 'function') opts.complete(res); } catch (e) {}
+            }, 10);
+            return Promise.resolve(res);
+          }
+          return orig(opts);
+        };
+      }
+      if (typeof wx.authorize === 'function') {
+        const orig = wx.authorize.bind(wx);
+        wx.authorize = function(opts) {
+          const scope = (opts && opts.scope) || '';
+          const pol = st.policy.authorize || 'observe';
+          push('authorize', { scope: scope, policy: pol });
+          if (pol === 'allow') {
+            const res = { errMsg: 'authorize:ok' };
+            setTimeout(() => {
+              try { if (opts && typeof opts.success === 'function') opts.success(res); } catch (e) {}
+              try { if (opts && typeof opts.complete === 'function') opts.complete(res); } catch (e) {}
+            }, 10);
+            return Promise.resolve(res);
+          }
+          if (pol === 'deny') {
+            const err = { errMsg: 'authorize:fail auth deny' };
+            setTimeout(() => {
+              try { if (opts && typeof opts.fail === 'function') opts.fail(err); } catch (e) {}
+              try { if (opts && typeof opts.complete === 'function') opts.complete(err); } catch (e) {}
+            }, 10);
+            return Promise.reject(err);
+          }
+          return orig(opts);
+        };
+      }
     }
-    if (typeof wx.showModal === 'function') {
-      const orig = wx.showModal.bind(wx);
-      wx.showModal = function(opts) {
-        const title = (opts && opts.title) || '';
-        const content = (opts && opts.content) || '';
-        const pol = st.policy.modal || 'observe';
-        push('modal', { title: title, content: content, policy: pol });
-        if (pol === 'confirm' || pol === 'cancel') {
-          const res = { confirm: pol === 'confirm', cancel: pol === 'cancel', errMsg: 'showModal:ok' };
-          setTimeout(() => {
-            try { if (opts && typeof opts.success === 'function') opts.success(res); } catch (e) {}
-            try { if (opts && typeof opts.complete === 'function') opts.complete(res); } catch (e) {}
-          }, 10);
-          return Promise.resolve(res);
-        }
-        return orig(opts);
-      };
-    }
-    if (typeof wx.showActionSheet === 'function') {
-      const orig = wx.showActionSheet.bind(wx);
-      wx.showActionSheet = function(opts) {
-        const items = (opts && Array.isArray(opts.itemList)) ? opts.itemList : [];
-        const pol = st.policy.action_sheet || 'observe';
-        push('action_sheet', { items: items, policy: pol });
-        if (pol === 'cancel') {
-          const err = { errMsg: 'showActionSheet:fail cancel' };
-          setTimeout(() => {
-            try { if (opts && typeof opts.fail === 'function') opts.fail(err); } catch (e) {}
-            try { if (opts && typeof opts.complete === 'function') opts.complete(err); } catch (e) {}
-          }, 10);
-          return Promise.reject(err);
-        }
-        if (pol.indexOf('index:') === 0) {
-          const idx = parseInt(pol.slice(6), 10) || 0;
-          const res = { tapIndex: idx, errMsg: 'showActionSheet:ok' };
-          setTimeout(() => {
-            try { if (opts && typeof opts.success === 'function') opts.success(res); } catch (e) {}
-            try { if (opts && typeof opts.complete === 'function') opts.complete(res); } catch (e) {}
-          }, 10);
-          return Promise.resolve(res);
-        }
-        return orig(opts);
-      };
-    }
-    if (typeof wx.authorize === 'function') {
-      const orig = wx.authorize.bind(wx);
-      wx.authorize = function(opts) {
-        const scope = (opts && opts.scope) || '';
-        const pol = st.policy.authorize || 'observe';
-        push('authorize', { scope: scope, policy: pol });
-        if (pol === 'allow') {
-          const res = { errMsg: 'authorize:ok' };
-          setTimeout(() => {
-            try { if (opts && typeof opts.success === 'function') opts.success(res); } catch (e) {}
-            try { if (opts && typeof opts.complete === 'function') opts.complete(res); } catch (e) {}
-          }, 10);
-          return Promise.resolve(res);
-        }
-        if (pol === 'deny') {
-          const err = { errMsg: 'authorize:fail auth deny' };
-          setTimeout(() => {
-            try { if (opts && typeof opts.fail === 'function') opts.fail(err); } catch (e) {}
-            try { if (opts && typeof opts.complete === 'function') opts.complete(err); } catch (e) {}
-          }, 10);
-          return Promise.reject(err);
-        }
-        return orig(opts);
-      };
-    }
-    if (typeof wx.onNeedPrivacyAuthorization === 'function') {
+    if (wx && typeof wx.onNeedPrivacyAuthorization === 'function') {
       const orig = wx.onNeedPrivacyAuthorization.bind(wx);
       wx.onNeedPrivacyAuthorization = function(cb) {
         return orig(function(resolve, eventInfo) {
@@ -117,7 +183,7 @@ const automationDialogInstallJS = `(() => {
       };
     }
   }
-  return { ok: true, policy: st.policy, seq: st.seq };
+  return { ok: true, bridge_hooked: st.bridgeHooked, policy: st.policy, seq: st.seq };
 })()`
 
 const automationCausalSnapshotJS = `(() => {

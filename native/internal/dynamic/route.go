@@ -113,7 +113,7 @@ func (m *Manager) RouteNavigate(ctx context.Context, args map[string]any) (any, 
 	}
 	path = normalizeRoutePath(path)
 	method, _ := args["method"].(string)
-	methods := []string{"reLaunch", "switchTab", "redirectTo", "navigateTo"}
+	methods := []string{"navigateTo", "switchTab", "redirectTo", "reLaunch"}
 	if method != "" {
 		methods = []string{method}
 	}

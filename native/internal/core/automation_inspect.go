@@ -63,9 +63,29 @@ func buildInspectCoreJS(depth string, includeStorage bool) string {
   const activeDataKeys = (top && top.data && typeof top.data === 'object') ? Object.keys(top.data) : [];
   const dataPreview = {};
   if (top && top.data && typeof top.data === 'object') {
-    const cap = full ? 60 : 16;
-    for (const k of activeDataKeys.slice(0, cap)) {
-      try { dataPreview[k] = trimVal(top.data[k], 0); } catch (e) { dataPreview[k] = '<err>'; }
+    const cap = full ? 60 : 6;
+    const strCap = full ? 500 : 60;
+    let added = 0;
+    for (const k of activeDataKeys) {
+      if (added >= cap) break;
+      if (!full && (k.startsWith('$') || k.startsWith('__'))) continue;
+      try {
+        const v = top.data[k];
+        if (!full) {
+          if (v == null || typeof v === 'boolean' || typeof v === 'number') {
+            dataPreview[k] = v;
+          } else if (typeof v === 'string') {
+            dataPreview[k] = v.length > strCap ? v.slice(0, strCap) + '...(' + v.length + ')' : v;
+          } else if (Array.isArray(v)) {
+            dataPreview[k] = '[Array(' + v.length + ')]';
+          } else if (typeof v === 'object') {
+            dataPreview[k] = '[Object(' + Object.keys(v).length + ' keys)]';
+          }
+        } else {
+          dataPreview[k] = trimVal(v, 0);
+        }
+        added++;
+      } catch (e) { dataPreview[k] = '<err>'; added++; }
     }
   }
   const ownMethods = top ? Object.keys(top).filter(k => typeof top[k] === 'function' && !k.startsWith('__') && !['onLoad','onReady','onShow','onHide','onUnload','onRouteDone','onResize','setData','triggerEvent','selectComponent','selectAllComponents'].includes(k)).slice(0, 30) : [];
@@ -165,7 +185,7 @@ func buildInspectCoreJS(depth string, includeStorage bool) string {
       webview_id: topWebviewId,
       data_keys: activeDataKeys,
       data_preview: dataPreview,
-      data_truncated: activeDataKeys.length > (full ? 60 : 16),
+      data_truncated: activeDataKeys.length > (full ? 60 : 6),
       own_methods: ownMethods
     },
     webview_frames: webviews,
@@ -270,6 +290,10 @@ func (s *Service) appletInspect(ctx context.Context, args map[string]any) (any, 
 	}
 	for k, v := range coreInfo {
 		if (k == "storage" && v == nil) || k == "dialog_hook_ready" {
+			continue
+		}
+		// Never overwrite the resolved session appid with an empty JS value (e.g. mini-games).
+		if k == "appid" && str(coreInfo, "appid") == "" && appid != "" {
 			continue
 		}
 		out[k] = v
