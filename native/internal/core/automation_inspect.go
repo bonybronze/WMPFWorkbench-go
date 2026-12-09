@@ -311,6 +311,8 @@ func (s *Service) appletInspect(ctx context.Context, args map[string]any) (any, 
 		"dialog_hook":       dialogHookReady,
 		"screenshot_window": winHWND > 0,
 		"tap_xy":            true,
+		"network_capture":   true,
+		"causal_trace":      true,
 		"recommended_flow":  recFlow,
 	}
 

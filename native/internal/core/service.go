@@ -103,6 +103,9 @@ func recoverableReadyFailureWithDetail(reason, detail string) bool {
 }
 
 func launchFailureMeta(reason, errText string) (code string, retriable bool, hint string) {
+	if strings.Contains(errText, "已在运行中") {
+		return "already_running", false, "该小程序已在运行中，请直接使用返回的 existing_session_id，或调用 launch(appid=..., reuse_if_running=true) 自动复用"
+	}
 	if isTransientNetworkText(errText) {
 		return "upstream_network_timeout", true, "上游应用宝/登录网络瞬断或超时，请稍后重试（或传 force_two_hop=true 走跳板二跳）"
 	}
@@ -1836,6 +1839,20 @@ func (s *Service) Call(ctx context.Context, name string, args map[string]any) (a
 					"restarted":      allowRestart && isTransientNetworkText(err.Error()),
 					"error":          err.Error(),
 					"hint":           hint,
+				}
+				if code == "already_running" {
+					for _, row := range s.Sessions() {
+						st := str(row, "state")
+						if st == "closed" || st == "error" || st == "stopping" {
+							continue
+						}
+						if str(row, "active_appid") == target || str(row, "appid") == target {
+							if esid := str(row, "session_id"); esid != "" {
+								payload["existing_session_id"] = esid
+								break
+							}
+						}
+					}
 				}
 				if twoHop {
 					payload = annotateLaunch(payload, target, hop).(map[string]any)

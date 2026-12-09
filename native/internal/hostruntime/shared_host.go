@@ -285,7 +285,7 @@ func (m *Manager) launchShared(ctx context.Context, id, entry string, seconds in
 	if h != nil {
 		h.cancelIdleTimerLocked()
 		if existing := h.byAppID[id]; existing != nil && !terminal(existing) {
-			return nil, fmt.Errorf("该账号下小程序 %s 已在运行中，请直接切换会话或先关闭后再启动", id)
+			return nil, fmt.Errorf("该账号下小程序 %s 已在运行中（session_id=%s），请直接复用该会话、传 reuse_if_running=true 或先关闭后再启动", id, existing.id)
 		}
 	}
 

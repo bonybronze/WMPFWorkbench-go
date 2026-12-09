@@ -266,4 +266,8 @@ func TestLaunchFailureMetaAndRecoverability(t *testing.T) {
 	if code2 != "login_required" || retriable2 {
 		t.Fatalf("unexpected login_required meta: code=%q retriable=%v", code2, retriable2)
 	}
+	code3, retriable3, hint3 := launchFailureMeta("session_error", "该账号下小程序 wx1111111111111111 已在运行中（session_id=abc123）")
+	if code3 != "already_running" || retriable3 || hint3 == "" {
+		t.Fatalf("unexpected already_running meta: code=%q retriable=%v hint=%q", code3, retriable3, hint3)
+	}
 }

@@ -118,7 +118,7 @@ const ServerInstructions = `WMPF 小程序工作台 MCP（微信小程序静态�
        - 单步交互用 applet.act(..., after="ui"|"screenshot") 把动作与下一步观察合并成 1 轮（@eN 绑定活 DOM 节点，防广告异步插屏偏移）；
        - 小游戏/Canvas/原生弹窗用 applet.screenshot(mode="window", grid=true|annotate=true) 获取带 100px 坐标标尺与 content_rect 的完整窗口截图，配合 applet.act(action="tap_xy", coord_space="window") 1:1 精准点击；
        - 抓包汇总优先用 network(action="summary")（自动去重与过滤噪声，支持会话关闭后传 session_id 离线查库）；结束后可调 applet.trace(action="export") 导出复现轨迹。
-   (5) 资源清理：连续切换测试多个小程序时，关闭前一个可传 close_runtime(session_id, keep_host_warm=true) 保持已登录宿主热保活（下一个小程序约 2.8s 秒启，提速 10x+）；全部结束务必调用 close_runtime(all=true) 或不带 keep_host_warm 彻底释放零残留。
+   (5) 资源清理：连续切换测试多个小程序时，关闭前一个可传 close_runtime(session_id, keep_host_warm=true) 保持已登录宿主热保活（下一个小程序约 3-8s 热启，提速 4-10x）；全部结束务必调用 close_runtime(all=true) 或不带 keep_host_warm 彻底释放零残留。
 3. 多小程序并发 / 多 Agent 协作：
    - 同账号可同时启动多个不同小程序（共享单宿主，不重复登录、不互踢），各会话独立调试端口并支持 set_window_visibility(session_id, hide) 独立实时显隐。
    - 多 Agent 并发时每个客户端自动隔离默认会话；同一 Agent 同时操作多个小程序时请显式传 session_id。如需复用已运行会话，launch 可传 reuse_if_running=true。
