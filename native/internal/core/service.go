@@ -1026,17 +1026,45 @@ func (s *Service) activeLaunch() (string, string) {
 }
 
 // launchForWS returns the running session id and active appid for a specific
-// bridge websocket URL.
+// bridge websocket URL. Always prefers active (non-closed/non-error) sessions
+// so a reused loopback port (e.g. after close_runtime(keep_host_warm=true))
+// never maps back to an earlier closed session.
 func (s *Service) launchForWS(ws string) (string, string) {
 	if s.Runtime == nil || ws == "" {
 		return ws, ""
 	}
-	for _, row := range s.Sessions() {
+	rows := s.Sessions()
+	matchRow := func(row map[string]any) bool {
 		if row["cdp_websocket"] == ws {
-			return str(row, "session_id"), str(row, "active_appid")
+			return true
 		}
 		if port := integer(row, "cdp_port"); port > 0 && fmt.Sprintf("ws://127.0.0.1:%d", port) == ws {
-			return str(row, "session_id"), str(row, "active_appid")
+			return true
+		}
+		return false
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		row := rows[i]
+		st := str(row, "state")
+		if st == "closed" || st == "error" {
+			continue
+		}
+		if matchRow(row) {
+			appID := str(row, "active_appid")
+			if appID == "" {
+				appID = str(row, "appid")
+			}
+			return str(row, "session_id"), appID
+		}
+	}
+	for i := len(rows) - 1; i >= 0; i-- {
+		row := rows[i]
+		if matchRow(row) {
+			appID := str(row, "active_appid")
+			if appID == "" {
+				appID = str(row, "appid")
+			}
+			return str(row, "session_id"), appID
 		}
 	}
 	return ws, ""

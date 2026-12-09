@@ -293,12 +293,17 @@ func (s *Service) resolveAutomationTarget(ctx context.Context, args map[string]a
 		sid = s.clientDefaultSessionID(ctx)
 	}
 	appid := ""
-	if ws != "" {
+	if sid != "" {
+		appid = s.sessionActiveAppID(sid)
+	}
+	if (sid == "" || appid == "") && ws != "" {
 		resolvedSID, resolvedApp := s.launchForWS(ws)
 		if sid == "" {
 			sid = resolvedSID
 		}
-		appid = resolvedApp
+		if appid == "" {
+			appid = resolvedApp
+		}
 	}
 	if appid == "" && sid != "" {
 		appid = s.sessionActiveAppID(sid)
