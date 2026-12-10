@@ -2228,6 +2228,12 @@
           "default": "auto",
           "description": "tap_xy 注入方式：auto/message（默认，PostMessage 后台点击，不移动系统光标、不抢焦点，隐藏窗口可用）| cdp（纯 WebView CDP 注入，不碰系统鼠标）| os（SendInput 硬件级点击，会抢占物理鼠标，默认禁用；仅当设置 WMPF_ALLOW_OS_INPUT=1 且目标窗口在最顶层时可用）"
         },
+        "require_stable": {
+          "type": "boolean",
+          "default": false,
+          "title": "要求几何稳定",
+          "description": "仅 coord_space=window 生效：为 true 时先校验活动 page-frame 是否覆盖整个渲染区（页面过渡中/分屏布局会偏移），不满足则返回 code=window_unstable 且不点击；为 false 时照常点击并在结果里带 geometry/geometry_warning"
+        },
         "path": {
           "type": "string",
           "description": "navigate：小程序路由路径"

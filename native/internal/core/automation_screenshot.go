@@ -209,6 +209,18 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 		drawCoordinateGrid(img, 100)
 	}
 
+	// Map the active page-frame from CSS pixels into window physical pixels.
+	// Everything returned to callers uses this space (same as tap_xy(window)
+	// and the captured image), so screenshots and coordinates stay aligned at
+	// any DPI scaling.
+	var geo frameGeometry
+	hasGeo := false
+	if conn != nil && hwnd > 0 {
+		if g, gerr := s.windowGeometry(ctx, conn, sid); gerr == nil {
+			geo, hasGeo = g, true
+		}
+	}
+
 	// Optional Set-of-Mark annotation boxes + @eN tags for recent elements.
 	annotatedCount := 0
 	if annotate {
@@ -219,44 +231,19 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 			if r.IsH5 {
 				continue
 			}
-			// Approximate client offset for full window mode (7px left border typical on Win11 WMPF).
 			ox, oy := r.FrameX+r.X, r.FrameY+r.Y
-			if actualMode == "window" {
+			ow, oh := r.W, r.H
+			if hasGeo {
+				ox = float64(geo.RendererX) + (r.FrameX+r.X)*geo.ScaleX
+				oy = float64(geo.RendererY) + (r.FrameY+r.Y)*geo.ScaleY
+				ow, oh = r.W*geo.ScaleX, r.H*geo.ScaleY
+			} else if actualMode == "window" {
+				// Legacy fallback when layout/CDP is unavailable.
 				ox += 7
 			}
-			drawAnnotationBox(img, int(ox), int(oy), int(r.W), int(r.H), red)
+			drawAnnotationBox(img, int(ox), int(oy), int(ow), int(oh), red)
 			drawBitmapTag(img, int(ox)+2, int(oy)+2, r.Ref, red)
 			annotatedCount++
-		}
-	}
-
-	// Detect active page-frame content bounding box (helps agents avoid blank margin in wide windows).
-	var contentRect map[string]any
-	if conn != nil {
-		var pfRect struct {
-			OK bool    `json:"ok"`
-			X  float64 `json:"x"`
-			Y  float64 `json:"y"`
-			W  float64 `json:"w"`
-			H  float64 `json:"h"`
-		}
-		if err := evalJSON(ctx, conn, 0, `(() => {
-  const f = document.querySelector('iframe[name=appContext]');
-  const aw = (f && f.contentWindow) || window;
-  const pages = (aw && typeof aw.getCurrentPages === 'function') ? (aw.getCurrentPages() || []) : [];
-  const top = pages.length ? pages[pages.length - 1] : null;
-  const wid = top && top.__wxWebviewId__ != null ? Number(top.__wxWebviewId__) : 0;
-  let pf = wid > 0 ? document.querySelector('iframe[name="page-frame_' + wid + '"]') : document.querySelector('iframe.page_frame');
-  if (!pf) return { ok: false };
-  const r = pf.getBoundingClientRect();
-  if (r.width < 10 || r.height < 10) return { ok: false };
-  return { ok: true, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
-})()`, false, &pfRect); err == nil && pfRect.OK {
-			ox := pfRect.X
-			if actualMode == "window" {
-				ox += 7
-			}
-			contentRect = map[string]any{"x": int(ox), "y": int(pfRect.Y), "w": int(pfRect.W), "h": int(pfRect.H)}
 		}
 	}
 
@@ -313,8 +300,16 @@ func (s *Service) appletScreenshot(ctx context.Context, args map[string]any) (an
 		out["grid_step_px"] = 100
 		out["grid_note"] = "网格刻度已在缩放前按原始窗口坐标绘制，直接读取标尺数字传给 tap_xy(coord_space='" + str(out, "coord_space") + "') 即可，无需再乘除 scale"
 	}
-	if contentRect != nil {
-		out["content_rect"] = contentRect
+	if hasGeo {
+		out["geometry"] = geometryMap(geo)
+		out["content_rect_space"] = "window_physical"
+		out["dpi_scale"] = map[string]any{"x": geo.ScaleX, "y": geo.ScaleY}
+		if geo.ActiveW > 0 && geo.ActiveH > 0 {
+			out["content_rect"] = map[string]any{"x": geo.ActiveX, "y": geo.ActiveY, "w": geo.ActiveW, "h": geo.ActiveH}
+		}
+		if !geo.Stable {
+			out["geometry_warning"] = geo.Note
+		}
 	}
 	if hwnd > 0 {
 		out["window_hwnd"] = hwnd
@@ -379,6 +374,30 @@ func (s *Service) actTapXY(ctx context.Context, conn *cdp.Session, sid string, a
 		return map[string]any{"ok": true, "coord_space": "webview", "input_mode": "cdp_fallback", "point": map[string]any{"x": x, "y": y}}, nil
 	}
 
+	// Preflight: map the active page-frame into window physical pixels. Window
+	// coordinates are only trustworthy when the active frame actually covers the
+	// renderer; a page transition or a split layout leaves it offset, and a click
+	// derived from a stale screenshot would land on the wrong pane.
+	var geo frameGeometry
+	hasGeo := false
+	if conn != nil {
+		if g, gerr := s.windowGeometry(ctx, conn, sid); gerr == nil {
+			geo, hasGeo = g, true
+		}
+	}
+	if boolean(args, "require_stable") {
+		if !hasGeo {
+			return map[string]any{"ok": false, "code": "window_unstable", "session_id": sid,
+				"error": "无法读取窗口几何（CDP 或 HWND 不可用），已拒绝窗口坐标点击"}, nil
+		}
+		if geo.Available && !geo.Stable {
+			return map[string]any{"ok": false, "code": "window_unstable", "session_id": sid,
+				"error":    geo.Note,
+				"geometry": geometryMap(geo),
+				"hint":     "等待页面过渡完成后重试，或改用 coord_space=\"webview\"/applet.act(tap, ref=...)"}, nil
+		}
+	}
+
 	px, py := int(math.Round(x)), int(math.Round(y))
 	if coordSpace == "viewport_ratio" {
 		w, h, err := getWindowDimensions(hwnd)
@@ -393,6 +412,12 @@ func (s *Service) actTapXY(ctx context.Context, conn *cdp.Session, sid string, a
 		return nil, err
 	}
 	res["coord_space"] = coordSpace
+	if hasGeo {
+		res["geometry"] = geometryMap(geo)
+		if !geo.Stable {
+			res["geometry_warning"] = geo.Note
+		}
+	}
 	return res, nil
 }
 
