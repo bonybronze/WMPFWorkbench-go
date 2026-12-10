@@ -116,7 +116,9 @@ const ServerInstructions = `WMPF 小程序工作台 MCP（微信小程序静态�
    (4) 高吞吐交互：
        - 多步确定性流程直接用 applet.batch(steps=[...], after="ui"|"light"|"screenshot") 单次原子跑完并汇总因果证据；
        - 单步交互用 applet.act(..., after="ui"|"screenshot") 把动作与下一步观察合并成 1 轮（@eN 绑定活 DOM 节点，防广告异步插屏偏移）；
-       - 小游戏/Canvas/原生弹窗用 applet.screenshot(mode="window", grid=true|annotate=true) 获取带 100px 坐标标尺与 content_rect 的完整窗口截图，配合 applet.act(action="tap_xy", coord_space="window") 1:1 精准点击；
+       - 小游戏/Canvas/原生弹窗用 applet.screenshot(mode="window", grid=true|annotate=true) 获取带 100px 坐标标尺、content_rect 与 geometry 的完整窗口截图，配合 applet.act(action="tap_xy", coord_space="window") 1:1 精准点击；
+       - content_rect/geometry 均为窗口物理像素（含 DPI 缩放），与 tap_xy(window) 同一坐标空间；页面内容优先 applet.act(tap, ref/text)（CDP，不受 DPI/窗口偏移影响），窗口坐标只用于原生标题栏/胶囊/原生菜单/原生确认弹窗（如“即将打开小程序”）；
+       - 页面切换后先看 geometry.stable：为 false 说明活动 page-frame 未覆盖渲染区（过渡/分屏），用 active_frame_rect 相对坐标，或传 require_stable=true 让工具直接返回 window_unstable 而不盲点；
        - 抓包汇总优先用 network(action="summary")（自动去重与过滤噪声，支持会话关闭后传 session_id 离线查库）；结束后可调 applet.trace(action="export") 导出复现轨迹。
    (5) 资源清理：连续切换测试多个小程序时，关闭前一个可传 close_runtime(session_id, keep_host_warm=true) 保持已登录宿主热保活（下一个小程序约 3-8s 热启，提速 4-10x）；全部结束务必调用 close_runtime(all=true) 或不带 keep_host_warm 彻底释放零残留。
 3. 多小程序并发 / 多 Agent 协作：
