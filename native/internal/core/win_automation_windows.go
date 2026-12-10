@@ -300,6 +300,9 @@ func clickWindowPoint(hwndVal uint64, x, y int, mode string) (map[string]any, er
 	sx := rect.Left + int32(x)
 	sy := rect.Top + int32(y)
 
+	// Only the explicit "os" mode may touch the system cursor. auto/message
+	// always go through PostMessageW below, which never moves the cursor or
+	// activates the window.
 	if mode == "os" {
 		if !osInputAllowed() {
 			return nil, errors.New("input_mode=os 会移动并抢占物理鼠标，默认禁用；请改用 message（PostMessage 后台点击，不抢鼠标、不抢焦点）或 cdp。确需硬件级输入时设置环境变量 WMPF_ALLOW_OS_INPUT=1")
