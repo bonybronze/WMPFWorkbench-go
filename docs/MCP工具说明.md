@@ -1,6 +1,6 @@
 # MCP 工具与迁移
 
-原来的 29 项包含过细的索引/NetLog 操作、重复的状态入口，以及只返回固定文档的工具。当前公开 49 项，按明确参数区分同一任务的来源或动作；固定说明由 MCP resources 提供。2026-11-13 新增 `cdp_events`，移除含已失效 runtime 分支的 `source_export`（其 `source=local` 分支原本可导出本地明文材料与 `report.json`；现由 `get_app_detail` / `index(action="packages")` 提供信息，不再落盘）。`decrypt_wxapkg` 提供本地离线解密能力（原先认为 V1MMWX 静态不可解，实测可用，见下文）。2026-11-22 新增 `export_mini_program` / `export_status`：从应用宝远端**在线下载任意小程序完整 wxapkg**（与离线 `decrypt_wxapkg` 互补）。
+原来的 29 项包含过细的索引/NetLog 操作、重复的状态入口，以及只返回固定文档的工具。当前公开 57 项，按明确参数区分同一任务的来源或动作；固定说明由 MCP resources 提供。2026-11-13 新增 `cdp_events`，移除含已失效 runtime 分支的 `source_export`（其 `source=local` 分支原本可导出本地明文材料与 `report.json`；现由 `get_app_detail` / `index(action="packages")` 提供信息，不再落盘）。`decrypt_wxapkg` 提供本地离线解密能力（原先认为 V1MMWX 静态不可解，实测可用，见下文）。2026-11-22 新增 `export_mini_program` / `export_status`：从应用宝远端**在线下载任意小程序完整 wxapkg**（与离线 `decrypt_wxapkg` 互补）。2026-12 新增 6 个 `applet.*` 自动化工具、`set_window_visibility` 与 `platform.spoof`。
 
 | 当前工具 | 职责 | 原入口迁移 |
 |---|---|---|
@@ -30,11 +30,21 @@
 | `package.resolve` | 解析本地包路径、来源与版本元数据 | 新增 |
 | `jump_mini_program` | 在已运行的小程序内发起跳转，native JSAPI 层改写目标 AppID，无需点击 | 新增 |
 | `confirm_phone_dialog` | 手机号授权弹窗：`auto` 开关零弹窗直通，`action=allow/deny` 确认当前弹窗 | 新增 |
+| `set_window_visibility` | 运行中按 `hide` 显示/隐藏小程序窗口；隐藏后仍可 CDP 调试与坐标点击 | 新增 |
+| `platform.spoof` | 业务侧平台伪装（`android`/`off`），基础库 `__wxConfig.platform` 保持 `windows` | 新增 |
+| `applet.inspect` | 分层观察（`light`/`ui`/`full`）：页面栈、`page.data`、`@eN` 元素、能力矩阵、最近弹窗 | 新增 |
+| `applet.act` | 统一交互：`tap`/`input`/`scroll`/`tap_xy`/`swipe`/`navigate`/`back`/`set_data`/`invoke_handler`/`set_dialog_policy`/`mock_location`/`wait`，返回降噪因果证据包 | 新增 |
+| `applet.batch` | 多步动作流水线（≤20 步），聚合路由、请求、wxapi、弹窗证据 | 新增 |
+| `applet.recon` | 一键侦察：运行态 + `@eN` + 能力矩阵 + L0/L1/L2 源码就绪度 + 去重业务端点 | 新增 |
+| `applet.screenshot` | 完整窗口截屏（`PrintWindow`）或 CDP 截屏；返回窗口物理像素的 `content_rect`/`geometry`/`dpi_scale` | 新增 |
+| `applet.trace` | 动作轨迹 `list`/`export`/`clear`（最近 200 步） | 新增 |
 | `cdp_select` | 多会话下显式切换活动调试桥；有可用连接则复用，不关闭其他会话 | 新增 |
 | `cdp.breakpoint` | 断点封装：按脚本名/行列或 scriptId 下断点、移除、查看 | 新增 |
 | `console.list` / `console.eval` | 结构化读取 console 输出 / 在页面上下文求值并返回 console 风格结果 | 新增 |
 | `fetch` | CDP Fetch 域请求拦截与自动放行 | 新增 |
 | `network` | CDP 网络抓包：list/get/body/search/ws/diff/clear/delete | 新增 |
+
+`applet.screenshot` 返回的 `content_rect` / `geometry` 是**窗口物理像素**（与 `tap_xy(coord_space="window")`、截图同一坐标空间），并带 `dpi_scale` 与 `viewport_css`；`geometry.stable=false` 表示活动 `page-frame` 未覆盖渲染区（页面过渡或分屏），应使用 `active_frame_rect` 相对坐标，或传 `require_stable=true` 让工具返回 `window_unstable` 而不盲点。页面 WXML 控件优先 `applet.act(tap, ref/text)`（CDP）；窗口坐标只用于原生标题栏/返回键/胶囊/原生菜单/原生确认弹窗（含「即将打开小程序」）。默认 `input_mode=auto/message` 走 `PostMessageW`，不移动光标、不抢焦点，隐藏窗口可用；`input_mode=os` 会抢占物理鼠标，默认禁用，仅当 `WMPF_ALLOW_OS_INPUT=1` 且目标窗口位于该屏幕点最顶层时可用。
 
 `decrypt_wxapkg` 是**异步任务**：`action=start` 建任务后立即返回 `task_id`（实测 0.05s），CLI 在后台线程执行，因此不占用 MCP 会话；随后用 `action=status`（省略 `task_id` 取最近任务）轮询进度，`action=list` 看最近任务，`action=cancel` 终止。状态同时写内存和 `data/desktop/decrypt/<task_id>/status.json`，stdio 多进程与 HTTP 单进程都能按 `task_id` 查询。
 
@@ -61,6 +71,13 @@ index {"action":"stats"}
 launch {"appid":"真实搜索结果的AppID"}
 launch {"appid":"真实搜索结果的AppID","seconds":3600}
 runtime_status {}
+applet.recon {"session_id":"启动返回的会话ID"}
+applet.inspect {"session_id":"启动返回的会话ID","depth":"ui","max_elements":60}
+applet.act {"session_id":"启动返回的会话ID","action":"tap","ref":"@e3"}
+applet.screenshot {"session_id":"启动返回的会话ID","mode":"window","grid":true}
+applet.act {"session_id":"启动返回的会话ID","action":"tap_xy","x":200,"y":650,"coord_space":"window","require_stable":true}
+applet.act {"session_id":"启动返回的会话ID","action":"navigate","path":"pages/index/index"}
+applet.trace {"session_id":"启动返回的会话ID","action":"export"}
 cdp_local_targets {}
 cdp_connect {}
 cdp_send {"method":"Debugger.enable"}
