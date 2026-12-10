@@ -153,11 +153,23 @@ func computeFrameGeometry(win, renderer winRect, layout cssLayout) (frameGeometr
 	g.Coverage = math.Min(1, float64(g.ActiveW*g.ActiveH)/float64(rw*rh))
 	g.OffsetX = g.ActiveX - g.RendererX
 	g.OffsetY = g.ActiveY - g.RendererY
-	g.Stable = g.OffsetX <= 2 && g.OffsetY <= 2 && g.Coverage >= 0.9
+	// The page frame normally starts below the native titlebar, so a vertical
+	// offset is expected; what matters is that it spans the renderer width and
+	// its bottom edge reaches the renderer bottom. A horizontal offset or a
+	// short frame means a page transition or a split layout.
+	bottomGap := g.RendererY + g.RendererH - (g.ActiveY + g.ActiveH)
+	g.Stable = absInt(g.OffsetX) <= 2 && absInt(g.ActiveW-g.RendererW) <= 2 && absInt(bottomGap) <= 2
 	if !g.Stable {
-		g.Note = "active page-frame 未覆盖整个渲染区（页面过渡中或分屏布局）；请使用 active_frame_rect 相对坐标，或等待过渡结束后重试"
+		g.Note = "active page-frame 未铺满渲染区（页面过渡中或分屏布局）；请使用 active_frame_rect 相对坐标，或等待过渡结束后重试"
 	}
 	return g, nil
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 // windowGeometry evaluates the page layout and maps it into window physical

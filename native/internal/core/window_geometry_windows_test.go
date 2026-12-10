@@ -24,12 +24,12 @@ func TestComputeFrameGeometryNormal(t *testing.T) {
 }
 
 func TestComputeFrameGeometryDPIScaling(t *testing.T) {
-	// 125% DPI: the renderer child is 520x900 physical for a 416x720 CSS viewport.
-	win := winRect{Left: 0, Top: 0, Right: 540, Bottom: 940}
-	renderer := winRect{Left: 7, Top: 0, Right: 527, Bottom: 900}
-	layout := cssLayout{OK: true, ViewportW: 416, ViewportH: 720,
-		Frames: []cssFrame{{Name: "page-frame_100", X: 0, Y: 64, W: 416, H: 720, Active: true}},
-		Active: &cssFrame{Name: "page-frame_100", X: 0, Y: 64, W: 416, H: 720, Active: true},
+	// 125% DPI: the renderer child is 520x977 physical for a 416x782 CSS viewport.
+	win := winRect{Left: 0, Top: 0, Right: 540, Bottom: 990}
+	renderer := winRect{Left: 7, Top: 0, Right: 527, Bottom: 977}
+	layout := cssLayout{OK: true, ViewportW: 416, ViewportH: 782,
+		Frames: []cssFrame{{Name: "page-frame_100", X: 0, Y: 64, W: 416, H: 718, Active: true}},
+		Active: &cssFrame{Name: "page-frame_100", X: 0, Y: 64, W: 416, H: 718, Active: true},
 	}
 	g, err := computeFrameGeometry(win, renderer, layout)
 	if err != nil {
@@ -42,8 +42,13 @@ func TestComputeFrameGeometryDPIScaling(t *testing.T) {
 	if g.ActiveY != 80 {
 		t.Fatalf("CSS y must be scaled to physical, got %d", g.ActiveY)
 	}
-	if g.ActiveW != 520 {
-		t.Fatalf("expected 520 physical width, got %d", g.ActiveW)
+	if g.ActiveW != 520 || g.ActiveH != 897 {
+		t.Fatalf("expected 520x897 physical frame, got %dx%d", g.ActiveW, g.ActiveH)
+	}
+	// The frame legitimately starts below the titlebar; it is still stable
+	// because it spans the full width and reaches the renderer bottom.
+	if !g.Stable {
+		t.Fatalf("titlebar offset must not be treated as unstable: %+v", g)
 	}
 }
 
