@@ -2226,7 +2226,7 @@
             "cdp"
           ],
           "default": "auto",
-          "description": "tap_xy 注入方式：auto/message（后台窗口无焦点点击）| os（SendInput 硬件级点击）| cdp（纯 WebView）"
+          "description": "tap_xy 注入方式：auto/message（默认，PostMessage 后台点击，不移动系统光标、不抢焦点，隐藏窗口可用）| cdp（纯 WebView CDP 注入，不碰系统鼠标）| os（SendInput 硬件级点击，会抢占物理鼠标，默认禁用；仅当设置 WMPF_ALLOW_OS_INPUT=1 且目标窗口在最顶层时可用）"
         },
         "path": {
           "type": "string",

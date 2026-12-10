@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"os"
 	"strings"
 	"syscall"
 	"time"
@@ -30,6 +31,8 @@ var (
 	procSetCursorPos        = modUser32.NewProc("SetCursorPos")
 	procGetSystemMetrics    = modUser32.NewProc("GetSystemMetrics")
 	procSendInput           = modUser32.NewProc("SendInput")
+	procWindowFromPoint     = modUser32.NewProc("WindowFromPoint")
+	procGetAncestor         = modUser32.NewProc("GetAncestor")
 	procCreateCompatibleDC  = modGdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC            = modGdi32.NewProc("DeleteDC")
 	procSelectObject        = modGdi32.NewProc("SelectObject")
@@ -229,6 +232,32 @@ func packLParam(x, y int32) uintptr {
 	return uintptr(uint32(uint16(int16(y)))<<16 | uint32(uint16(int16(x))))
 }
 
+// osInputAllowed reports whether SendInput-based clicks are enabled. They move
+// the real system cursor and briefly take over the user's mouse, so they are
+// off by default. MCP callers should use message (PostMessage) or cdp, neither
+// of which touches the cursor.
+func osInputAllowed() bool {
+	return os.Getenv("WMPF_ALLOW_OS_INPUT") == "1"
+}
+
+// windowAtPointIs reports whether hwnd (or its root window) owns the topmost
+// window at the given screen point. OS input is refused when the applet is
+// covered or inactive so a click cannot land on another application.
+func windowAtPointIs(hwnd uintptr, sx, sy int32) bool {
+	packed := uintptr(uint32(sx)) | uintptr(uint32(sy))<<32
+	hit, _, _ := procWindowFromPoint.Call(packed)
+	if hit == 0 {
+		return false
+	}
+	const gaRoot = 2
+	hitRoot, _, _ := procGetAncestor.Call(hit, gaRoot)
+	targetRoot, _, _ := procGetAncestor.Call(hwnd, gaRoot)
+	if hitRoot == 0 || targetRoot == 0 {
+		return false
+	}
+	return hitRoot == targetRoot
+}
+
 func sendOSMouseClick(sx, sy int32) error {
 	vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
 	vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
@@ -272,6 +301,12 @@ func clickWindowPoint(hwndVal uint64, x, y int, mode string) (map[string]any, er
 	sy := rect.Top + int32(y)
 
 	if mode == "os" {
+		if !osInputAllowed() {
+			return nil, errors.New("input_mode=os 会移动并抢占物理鼠标，默认禁用；请改用 message（PostMessage 后台点击，不抢鼠标、不抢焦点）或 cdp。确需硬件级输入时设置环境变量 WMPF_ALLOW_OS_INPUT=1")
+		}
+		if !windowAtPointIs(hwnd, sx, sy) {
+			return nil, errors.New("目标窗口当前不在该屏幕坐标的最顶层（被遮挡或未激活），已拒绝 os 输入以免误点其他窗口")
+		}
 		if err := sendOSMouseClick(sx, sy); err != nil {
 			return nil, err
 		}

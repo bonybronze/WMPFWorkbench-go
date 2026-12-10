@@ -628,35 +628,57 @@ func (s *Service) actTap(ctx context.Context, conn *cdp.Session, auto *SessionAu
 			Y            float64        `json:"y"`
 			Rect         map[string]any `json:"rect"`
 		}
-		if err := evalJSON(ctx, conn, 0, resolveLiveRefInActiveFrameJS(r.FrameName, ref, r.PageGen, r.Tag, r.Text), false, &live); err == nil {
-			if live.Mismatch {
-				return map[string]any{
-					"ok":            false,
-					"code":          "ref_mismatch",
-					"ref":           ref,
-					"expected_tag":  live.ExpectedTag,
-					"actual_tag":    live.ActualTag,
-					"expected_text": live.ExpectedText,
-					"actual_text":   live.ActualText,
-					"error":         live.Error,
-					"hint":          "页面内元素已动态变更，请重新调用 applet.inspect(depth='ui') 获取最新 @eN 或改用 text=... 精确点击",
-				}, nil
-			}
-			if live.Stale {
-				return map[string]any{
-					"ok":    false,
-					"code":  "stale_ref",
-					"ref":   ref,
-					"error": live.Error,
-					"hint":  "请重新调用 applet.inspect(depth='ui') 刷新元素引用",
-				}, nil
-			}
-			if live.OK {
-				vx, vy = live.X, live.Y
-				liveResolved = true
-				liveRect = live.Rect
-			}
+		if err := evalJSON(ctx, conn, 0, resolveLiveRefInActiveFrameJS(r.FrameName, ref, r.PageGen, r.Tag, r.Text), false, &live); err != nil {
+			// Never fall back to the coordinates captured at inspect time: the page
+			// may have navigated, reloaded, or lost its ref registry, so the old
+			// point can land on a completely different control. Fail closed.
+			return map[string]any{
+				"ok":    false,
+				"code":  "stale_ref",
+				"ref":   ref,
+				"error": "无法在当前页面校验元素引用：" + err.Error(),
+				"hint":  "页面可能已切换或正在重载，请重新调用 applet.inspect(depth='ui') 获取最新 @eN，或改用 text=... 精确点击",
+			}, nil
 		}
+		if live.Mismatch {
+			return map[string]any{
+				"ok":            false,
+				"code":          "ref_mismatch",
+				"ref":           ref,
+				"expected_tag":  live.ExpectedTag,
+				"actual_tag":    live.ActualTag,
+				"expected_text": live.ExpectedText,
+				"actual_text":   live.ActualText,
+				"error":         live.Error,
+				"hint":          "页面内元素已动态变更，请重新调用 applet.inspect(depth='ui') 获取最新 @eN 或改用 text=... 精确点击",
+			}, nil
+		}
+		if live.Stale {
+			return map[string]any{
+				"ok":    false,
+				"code":  "stale_ref",
+				"ref":   ref,
+				"error": live.Error,
+				"hint":  "请重新调用 applet.inspect(depth='ui') 刷新元素引用",
+			}, nil
+		}
+		if !live.OK {
+			// fallback: the frame or the __wmpfRefNodes registry disappeared while
+			// the generation still matched (concurrent inspect, in-place webview
+			// reload, or a transient evaluate). Clicking the stale point silently
+			// is worse than failing, because the caller sees ok=true.
+			return map[string]any{
+				"ok":       false,
+				"code":     "stale_ref",
+				"ref":      ref,
+				"fallback": true,
+				"error":    "元素引用在当前页面已失效（页面帧或引用注册表已重建），已阻止按旧坐标点击",
+				"hint":     "请重新调用 applet.inspect(depth='ui') 获取最新 @eN，或改用 text=... 精确点击",
+			}, nil
+		}
+		vx, vy = live.X, live.Y
+		liveResolved = true
+		liveRect = live.Rect
 		if err := dispatchCDPMouseClick(ctx, conn, vx, vy); err != nil {
 			return nil, err
 		}
