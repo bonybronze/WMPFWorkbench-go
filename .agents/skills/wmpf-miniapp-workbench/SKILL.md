@@ -66,7 +66,8 @@ description: >-
 - **分层观察 (`applet.inspect`)**：按需用 `depth="light"` / `depth="ui"`（`@eN` 已绑定活 DOM 节点，自动抗广告插屏 100px+ 偏移）。
 - **批量原子流水线 (`applet.batch`)**：多步确定性流程（如 `set_dialog_policy → input → tap → scroll → navigate`）直接打包到 `applet.batch({ steps: [...], after: "ui"|"light"|"screenshot" })` 单次跑完，大幅减少 LLM 轮次与 Token。
 - **单步动作 + 合并下一帧观察 (`applet.act`)**：支持传 `after: "ui"|"light"|"screenshot"`，把「动作 + 观察」两轮合为一轮；每次返回降噪后的 `causal_trace`（路由、`data_diff`、新触发业务请求/`wxapi`/云函数、底层 `WeixinJSBridge` 弹窗）。
-- **全窗口视觉定位 (`applet.screenshot`)**：`applet.screenshot({ mode: "window", grid: true, annotate: true })` 返回完整原生窗口 + `content_rect`（内容区包围盒）+ 100px 窗口坐标标尺 + `@eN` Set-of-Mark 红框标签，与 `applet.act({ action: "tap_xy", coord_space: "window" })` 1:1 对齐。
+- **全窗口视觉定位 (`applet.screenshot`)**：返回完整原生窗口 + 100px 标尺 + `@eN` 标注；`content_rect`/`geometry` 均为**窗口物理像素**（附 `dpi_scale`），与 `tap_xy(coord_space="window")` 同一坐标空间。`geometry.stable=false` 表示活动页未覆盖渲染区（页面过渡/分屏），按 `active_frame_rect` 取相对坐标，或传 `require_stable=true` 让工具返回 `window_unstable` 而不是盲点。
+- **原生弹层坐标点击**：标题栏返回键、胶囊、胶囊菜单、`wx.showModal`、跳转确认框（“即将打开…”) 不在 DOM 内，用 `applet.screenshot` 取坐标后 `applet.act(action="tap_xy", coord_space="window")`；页面内容优先 `applet.act(tap, ref/text)`（CDP）。
 - **一键解密与抓包摘要**：`decrypt_wxapkg({ action: "start", appid, wait: true })` 单次等待解密完成免轮询；`network({ action: "summary" })` 聚合去重业务接口并自动去噪（支持会话关闭后传 `session_id` 离线查询）；`applet.trace({ action: "export" })` 导出复现轨迹。
 - **连续测试多款小程序热保活**：关闭前一个时传 `close_runtime({ session_id, keep_host_warm: true })` 保留已登录宿主 5 分钟（下一个小程序约 2.8s 秒启，省去 30s+ 冷启）；全部测试结束调 `close_runtime({ all: true })` 彻底释放零残留。
 - **手机号授权弹窗**：遇到 `wx.getPhoneNumber` 原生弹窗可用 `confirm_phone_dialog({ action: "allow" })` 或 `applet.screenshot` + `tap_xy(coord_space="window")`。
@@ -93,8 +94,10 @@ description: >-
 1. **业务 JS 在 `iframe[name=appContext]` 内，不在顶层 `window`**
    - 直接在 `console.eval` / `cdp_evaluate` 执行 `wx.xxx` 或 `getCurrentPages()` 会报 `ReferenceError`。
    - 正确写法：先取 `const w = document.querySelector('iframe[name=appContext]')?.contentWindow`，再访问 `w.wx`、`w.__wxConfig`、`w.getCurrentPages()`。
-2. **全窗口视觉与坐标对齐**
-   - `applet.screenshot({ mode: "window" })` 截取的是完整原生窗口（含 `flue.dll` 渲染的标题栏、返回键、胶囊与原生弹窗），其像素坐标与 `applet.act({ action: "tap_xy", coord_space: "window" })` / `swipe` 严格 1:1 对应；需要硬件级鼠标输入时可传 `input_mode: "os"`（需窗口可见）。
+2. **窗口坐标只给原生层，页面内容优先元素点击**
+   - `content_rect` / `geometry` 是窗口物理像素；`geometry.stable=false` 说明活动页偏移（页面过渡或分屏），先等过渡结束或按 `active_frame_rect` 取相对坐标，必要时传 `require_stable=true` 让工具直接报 `window_unstable`。
+   - 页面 WXML 控件用 `applet.act(tap, ref/text)`（CDP），不受 DPI 与窗口偏移影响；只有原生标题栏、返回键、胶囊、胶囊菜单、原生确认弹窗（含“即将打开…”) 才用 `tap_xy(coord_space="window")`。
+   - `input_mode="os"` 会抢占物理鼠标，默认禁用（需 `WMPF_ALLOW_OS_INPUT=1` 且窗口在最顶层）；默认 `auto/message/cdp` 不移动光标、不抢焦点，隐藏窗口可用。
 3. **搜索防风控**
    - `search_mini_programs` 的 `wechat` / `yyb` 源均使用登录账号请求线上服务，结果缓存 10 分钟；切勿在循环里批量搜词。
 4. **验证与收尾**

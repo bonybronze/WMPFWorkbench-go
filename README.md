@@ -7,7 +7,7 @@
 <p>
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078D4?style=flat-square" alt="platform">
   <img src="https://img.shields.io/badge/Go-1.23%2B-00ADD8?style=flat-square&logo=go" alt="go">
-  <img src="https://img.shields.io/badge/MCP-49%20tools-7C3AED?style=flat-square" alt="mcp">
+  <img src="https://img.shields.io/badge/MCP-57%20tools-7C3AED?style=flat-square" alt="mcp">
   <img src="https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square" alt="license">
   </p>
 
@@ -32,7 +32,7 @@
 
 | 扫码登录 | 检索 | 独立启动 | 运行时调试 | 代码还原 | 包导出 | Agent 接入 |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| 微信扫码<br>账号仅存本机 | 在线 + 本地<br>离线可查 | 自带宿主<br>脱离微信 | 页面/请求/异常<br>可求值 | 加密包离线<br>还原工程 | 任意小程序<br>在线下载 | 49 个工具<br>MCP 开放 |
+| 微信扫码<br>账号仅存本机 | 在线 + 本地<br>离线可查 | 自带宿主<br>脱离微信 | 页面/请求/异常<br>可求值 | 加密包离线<br>还原工程 | 任意小程序<br>在线下载 | 57 个工具<br>MCP 开放 |
 
 </div>
 
@@ -164,7 +164,7 @@
 <br><br>
 
 ### MCP 工具面板
-49 项工具可搜索、分组、逐项或批量开关
+57 项工具可搜索、分组、逐项或批量开关
 
 <img src="docs/images/wx_10.png" alt="MCP 工具面板" width="860">
 
@@ -257,6 +257,23 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 
 ---
 
+## 输入、坐标与鼠标占用
+
+自动化点击默认**不移动系统鼠标、不抢焦点**，隐藏窗口同样可用：
+
+| 路径 | 实现 | 适用 |
+|:---|:---|:---|
+| 元素点击 `applet.act(action="tap", ref/text=...)` | CDP `Input.dispatchMouseEvent` | 页面 WXML 控件（首选，不受 DPI 与窗口偏移影响） |
+| 坐标点击 `tap_xy(coord_space="window")`，`input_mode=auto/message`（默认） | Win32 `PostMessageW` 投递给真正命中的渲染子窗 | 小游戏画布、原生标题栏/返回键/胶囊、原生菜单、原生确认弹窗（含「即将打开小程序」） |
+| 坐标点击 `coord_space="webview"` 或 `input_mode="cdp"` | CDP 注入 | 只关心 WebView 内容、需要绕开窗口偏移时 |
+| `input_mode="os"` | `SendInput` + 光标还原 | **默认禁用**；仅当 `WMPF_ALLOW_OS_INPUT=1` 且目标窗口位于该屏幕点最顶层时可用 |
+
+`applet.screenshot` 返回的 `content_rect` 与 `geometry` 均为**窗口物理像素**（与 `tap_xy(coord_space="window")`、截图本身同一坐标空间），并附 `dpi_scale` 与 `viewport_css`。`geometry.stable=false` 表示活动 `page-frame` 未覆盖渲染区（页面过渡中或分屏布局），此时应按 `active_frame_rect` 使用相对坐标，或传 `require_stable=true` 让工具返回 `window_unstable` 而不是盲点。
+
+`content_rect` 是 `window_physical` 坐标，不再随系统缩放比例漂移；外部工具（如 PowerShell/Python 的 `GetWindowRect`）若未声明 DPI 感知，看到的是逻辑像素，两者相差一个 `dpi_scale`。
+
+---
+
 ## 诊断日志导出
 
 **入口**：「关于」页 →「诊断日志」→「导出诊断日志（ZIP）」。选择保存位置后，会把最近一次启动失败会话打包成 ZIP；`failed_at`（支持多种时间格式）决定选取哪个会话，同秒时按文件 mtime、会话 ID 依次判定。
@@ -271,13 +288,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 
 ---
 
-## MCP 工具（49 个）
+## MCP 工具（57 个）
 
 | 分组 | 工具 |
 |:---|:---|
 | 搜索与索引 | `search_mini_programs` · `get_app_detail` · `index` |
 | 账号 | `login_status` |
-| 运行时 | `launch` · `close_runtime` · `jump_mini_program` · `confirm_phone_dialog` · `runtime_status` |
+| 运行时 | `launch` · `close_runtime` · `set_window_visibility` · `jump_mini_program` · `confirm_phone_dialog` · `platform.spoof` · `runtime_status` |
+| 自动化 | `applet.inspect` · `applet.act` · `applet.batch` · `applet.recon` · `applet.screenshot` · `applet.trace` |
 | 调试 | `cdp_local_targets` · `cdp_connect` · `cdp_select` · `cdp_evaluate` · `cdp_send` · `cdp.breakpoint` · `cdp_events` · `cdp_scripts` · `console.list` · `console.eval` · `fetch` |
 | 网络 | `netlog` · `network` |
 | 源码 | `decrypt_wxapkg` · `extract_api_surface` |
@@ -300,6 +318,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File native\build-release.ps1
 - `f27` 启动信封由应用宝服务端签发，本项目不含也无法生成服务端密钥；直启流程仍需应用宝服务端签发。
 - WMPF Runtime 版本与文件 SHA 精确绑定，其他版本不能替代；请从专用运行库仓库获取匹配版本。
 - 部分小程序的 worker、插件与媒体能力以实际兼容情况为准；还原产物是运行时结果，不等同官方工程。
+- 系统级对话框（文件选择/保存）、输入法候选、以及依赖真实光标坐标的控件不在自动化范围内；`input_mode="os"` 默认关闭。
+- 页面切换瞬间的窗口截图可能包含过渡帧；用 `geometry.stable` 或 `require_stable=true` 判定，避免按旧坐标点击。
 - 当前仅支持 Windows x64，依赖 WebView2、WMPF Runtime 与 `wx-dump` sidecar。
 
 ---
