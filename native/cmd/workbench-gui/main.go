@@ -43,7 +43,7 @@ var assets embed.FS
 //go:embed assets/app_icon.jpg
 var iconData []byte
 
-const appVersion = "1.1.2"
+const appVersion = "1.1.3"
 
 // Repeated log lines are suppressed for this window after their timestamp is
 // removed; the 5s UI poller otherwise turns one failure into hundreds of rows.

@@ -43,6 +43,8 @@ if (-not $WxapkgDumpExe) {
     $parent = Split-Path -Parent $root          # repo's parent
     $grand = Split-Path -Parent $parent         # workspace root (sibling checkouts live here)
     foreach ($candidate in @(
+        (Join-Path $parent 'wx-dump\target\release\wx-dump.exe'),
+        (Join-Path $grand 'wx-dump\target\release\wx-dump.exe'),
         (Join-Path $parent 'wxapkg-dump-bin\wxapkg-dump.exe'),
         (Join-Path $parent 'wxapkg-dump\target\release\wxapkg-dump.exe'),
         (Join-Path $grand 'wxapkg-dump-bin\wxapkg-dump.exe'),
